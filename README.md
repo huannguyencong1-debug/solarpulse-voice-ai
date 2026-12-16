@@ -1,6 +1,7 @@
 # SolarPulse AI — Real-Time Solar PV & Battery Storage (BESS) Voice Engineering Concierge
 
 **Twilio Voice AI Hackathon (Track 1: The Voice AI Agent)**  
+**Live Deployment (24/7 Cloud Run):** https://solarpulse-ai-531644132267.us-central1.run.app  
 **License:** Apache-2.0
 
 SolarPulse AI is a real-time phone engineering concierge built with **Twilio ConversationRelay**, **FastAPI WebSockets**, **deterministic Python solar/BESS physics & financial modeling**, **automated Twilio SMS technical recaps**, an **Outbound Call Trigger**, and a **synchronized Live Engineering Ops Dashboard**.
@@ -41,6 +42,7 @@ Caller Phone / Judge Phone (Inbound Dial OR 1-Click Outbound Trigger)
 - **Physics-Backed Roof & BESS Engineering (Zero Hallucinated Math):** Models 9 regional solar irradiance & utility tariff profiles across the US (CA NEM 3.0, TX, AZ, FL, NY, National Avg) and Vietnam (Ho Chi Minh City, Hanoi, Da Nang). Enforces real roof-area packing limits (`m2/kWp` by roof type), caps capacity automatically if a roof is tight, flags engineering warnings, and simulates 20-year cumulative net cashflow with `0.5%/yr` degradation, `2.5%/yr` tariff escalation, and Year-12 LFP battery refresh.
 - **Bilingual Live Switching (`en-US` <-> `vi-VN`):** Defaults to English for international callers and switches ConversationRelay's STT + TTS language seamlessly mid-call via voice request or pressing **`2`** (`DTMF`).
 - **Two Ways for Judges to Test Live:** Dial the Twilio hotline directly **OR** open the Live Dashboard, enter a phone number, and click **Call My Phone** (`POST /api/calls/outbound`), plus an offline-ready **Browser Call Simulator** driving the exact same agent and dashboard WebSocket.
+- **Production Abuse & Budget Guardrails:** Outbound demo calls enforce per-IP cooldowns (`20s`), destination prefix allowlists (`+1`, `+84`), a persistent SQLite daily cap (`MAX_OUTBOUND_CALLS_PER_DAY=20`), a `10-minute` Twilio call duration cap (`time_limit=600`), and proxy-aware `X-Twilio-Signature` validation for Cloud Run.
 
 ---
 
