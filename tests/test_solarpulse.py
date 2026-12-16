@@ -1,0 +1,271 @@
+"""Automated test suite for SolarPulse AI (engine, storage, API, ConversationRelay WS & barge-in)."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import tempfile
+import unittest
+
+from fastapi.testclient import TestClient
+
+from app import main as main_mod
+from app.solar_engine import calculate_solar_bess_system
+from app.storage import SolarPulseStore
+from app.voice_agent import sanitize_spoken_chunk
+
+
+class TestSolarEngine(unittest.TestCase):
+    def test_california_residential_with_bess_and_itc(self) -> None:
+        res = calculate_solar_bess_system(
+            location="San Jose, CA",
+            monthly_bill=380.0,
+            property_type="residential",
+            roof_type="pitched shingle",
+            backup_hours=12.0,
+        )
+        self.assertEqual(res["region"]["key"], "california")
+        self.assertEqual(res["financials"]["currency"], "USD")
+        self.assertGreater(res["sizing"]["pv_kwp"], 4.0)
+        self.assertGreaterEqual(res["sizing"]["bess_kwh"], 10.0)
+        self.assertGreater(res["financials"]["incentive_amount"], 0.0)
+        self.assertEqual(len(res["financials"]["cashflow_20yr"]), 21)
+        self.assertAlmostEqual(
+            res["financials"]["cashflow_20yr"][0]["net_cashflow"],
+            -res["financials"]["net_capex"],
+            places=2,
+        )
+        self.assertLess(res["financials"]["payback_years"], 15.0)
+
+    def test_tight_roof_triggers_physical_cap_and_warning(self) -> None:
+        res = calculate_solar_bess_system(
+            location="San Jose, CA",
+            monthly_bill=500.0,
+            roof_area_m2=28.0,
+            roof_type="flat concrete",
+            backup_hours=0.0,
+        )
+        self.assertTrue(res["sizing"]["roof_constrained"])
+        self.assertLessEqual(res["sizing"]["required_roof_m2"], 28.5)
+        self.assertTrue(any("caps the array" in w for w in res["engineering_warnings"]))
+        self.assertTrue(any("NEM 3.0" in w for w in res["engineering_warnings"]))
+
+    def test_vietnam_hcmc_vnd_commercial(self) -> None:
+        res = calculate_solar_bess_system(
+            location="Ho Chi Minh City",
+            monthly_bill=18_000_000.0,
+            bill_currency="VND",
+            property_type="commercial",
+            roof_type="metal factory roof",
+            backup_hours=4.0,
+        )
+        self.assertEqual(res["region"]["key"], "hcmc")
+        self.assertEqual(res["financials"]["currency"], "VND")
+        self.assertEqual(res["sizing"]["panel_watts"], 550)
+        self.assertEqual(res["financials"]["incentive_amount"], 0.0)
+        self.assertGreater(res["production"]["co2_offset_tons_per_year"], 10.0)
+
+    def test_spoken_sanitizer_removes_markdown(self) -> None:
+        self.assertEqual(sanitize_spoken_chunk("**8.6 kWp** `system`\n#1"), "8.6 kWp system 1")
+
+
+class TestStorageAndScheduler(unittest.TestCase):
+    def test_booking_conflict_prevention(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            st = SolarPulseStore(Path(td) / "test.db")
+            st.upsert_call("CALL-1", "+14155551111")
+            slots = st.get_available_slots()
+            initial_open = len(slots)
+            self.assertGreaterEqual(initial_open, 6)
+            slot_iso = slots[0]["slot_iso"]
+
+            b1 = st.book_slot(
+                call_sid="CALL-1",
+                caller_name="Jane Doe",
+                caller_phone="+14155551111",
+                address="123 Solar Way, San Jose",
+                slot_iso=slot_iso,
+                pv_kwp=8.6,
+                bess_kwh=15.0,
+            )
+            self.assertTrue(b1["booked"])
+            self.assertEqual(st.get_dashboard_snapshot()["total_available_slots"], initial_open - 1)
+
+            # Second caller requesting exact same slot must be prevented cleanly
+            st.upsert_call("CALL-2", "+14155552222")
+            b2 = st.book_slot(
+                call_sid="CALL-2",
+                caller_name="John Smith",
+                caller_phone="+14155552222",
+                address="456 Oak Ave",
+                slot_iso=slot_iso,
+            )
+            self.assertFalse(b2["booked"])
+            self.assertIn("available_slots", b2)
+
+
+class TestFastAPIAndConversationRelayWS(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._orig_store = main_mod.store
+        self._orig_key = os.environ.get("LLM_API_KEY")
+        os.environ["LLM_API_KEY"] = ""  # force deterministic offline fallback for unit tests
+        main_mod.store = SolarPulseStore(Path(self._tmpdir.name) / "api_test.db")
+        main_mod.sim_agents.clear()
+        self.client = TestClient(main_mod.app)
+
+    def tearDown(self) -> None:
+        main_mod.store = self._orig_store
+        if self._orig_key is None:
+            os.environ.pop("LLM_API_KEY", None)
+        else:
+            os.environ["LLM_API_KEY"] = self._orig_key
+        self._tmpdir.cleanup()
+
+    def test_health_index_twiml_and_outbound_validation(self) -> None:
+        r_idx = self.client.get("/")
+        self.assertEqual(r_idx.status_code, 200)
+        self.assertIn("SolarPulse AI", r_idx.text)
+
+        r_h = self.client.get("/health")
+        self.assertEqual(r_h.status_code, 200)
+        self.assertEqual(r_h.json()["status"], "ok")
+
+        r_twiml = self.client.post("/twiml", data={"CallSid": "CA123"})
+        self.assertEqual(r_twiml.status_code, 200)
+        self.assertIn("<ConversationRelay", r_twiml.text)
+        self.assertIn('interruptible="true"', r_twiml.text)
+        self.assertIn('dtmfDetection="true"', r_twiml.text)
+        self.assertIn('code="vi-VN"', r_twiml.text)
+
+        r_bad = self.client.post("/api/calls/outbound", json={"to_phone": "not-a-phone"})
+        self.assertEqual(r_bad.status_code, 400)
+
+        # Unsupported country prefix must be blocked to protect Twilio credits
+        r_geo = self.client.post("/api/calls/outbound", json={"to_phone": "+442079460123"})
+        self.assertEqual(r_geo.status_code, 400)
+        self.assertIn("restricted to prefixes", r_geo.json()["error"])
+
+        # Daily outbound cap must return HTTP 429 once reached
+        orig_cap = os.environ.get("MAX_OUTBOUND_CALLS_PER_DAY")
+        try:
+            os.environ["MAX_OUTBOUND_CALLS_PER_DAY"] = "2"
+            main_mod.store.log_outbound_attempt(to_phone="+14155551111", client_ip="1.1.1.1", call_sid="CA1")
+            main_mod.store.log_outbound_attempt(to_phone="+14155552222", client_ip="1.1.1.2", call_sid="CA2")
+            r_cap = self.client.post("/api/calls/outbound", json={"to_phone": "+14155553333"})
+            self.assertEqual(r_cap.status_code, 429)
+            self.assertIn("Daily outbound demo limit", r_cap.json()["error"])
+        finally:
+            if orig_cap is None:
+                os.environ.pop("MAX_OUTBOUND_CALLS_PER_DAY", None)
+            else:
+                os.environ["MAX_OUTBOUND_CALLS_PER_DAY"] = orig_cap
+
+    def test_browser_simulator_full_engineering_flow(self) -> None:
+        r1 = self.client.post(
+            "/api/simulate/turn",
+            json={"text": "I live in San Jose California and my bill is $380 a month with 12 hours backup."},
+        )
+        self.assertEqual(r1.status_code, 200)
+        d1 = r1.json()
+        sid = d1["session_id"]
+        self.assertIsNotNone(d1["sizing"])
+        self.assertGreater(d1["sizing"]["sizing"]["bess_kwh"], 0)
+
+        # Follow-up tight roof recalculation
+        r2 = self.client.post(
+            "/api/simulate/turn",
+            json={"session_id": sid, "text": "Wait my usable roof is only 30 m2 of flat concrete."},
+        )
+        self.assertEqual(r2.status_code, 200)
+        self.assertTrue(r2.json()["sizing"]["sizing"]["roof_constrained"])
+
+        # Book site survey + SMS recap
+        r3 = self.client.post(
+            "/api/simulate/turn",
+            json={"session_id": sid, "text": "Please book the earliest survey and send me an SMS summary."},
+        )
+        self.assertEqual(r3.status_code, 200)
+        d3 = r3.json()
+        self.assertTrue(d3["booking"]["booked"])
+        self.assertGreaterEqual(len(d3["call"]["sms_logs"]), 1)
+
+    def test_conversation_relay_ws_streaming_interrupt_and_dtmf_language(self) -> None:
+        with self.client.websocket_connect("/ws") as ws:
+            ws.send_json(
+                {
+                    "type": "setup",
+                    "callSid": "CA_TEST_RELAY_01",
+                    "from": "+14155550101",
+                    "customParameters": {"direction": "inbound", "initialLanguage": "en-US"},
+                }
+            )
+            ws.send_json(
+                {
+                    "type": "prompt",
+                    "voicePrompt": "My home is in Austin Texas and my bill is $320 a month with 8 hours battery backup.",
+                }
+            )
+            # Receive streaming text frames until last=True
+            tokens = []
+            while True:
+                frame = ws.receive_json()
+                self.assertEqual(frame["type"], "text")
+                tokens.append(frame["token"])
+                if frame["last"]:
+                    break
+            full_text = "".join(tokens)
+            self.assertIn("Texas", full_text)
+
+            # Test barge-in interrupt + immediate recovery
+            ws.send_json(
+                {
+                    "type": "prompt",
+                    "voicePrompt": "Can you recalculate for San Jose California with $450 monthly bill and 12 hours backup?",
+                }
+            )
+            first_tok = ws.receive_json()
+            self.assertEqual(first_tok["type"], "text")
+            ws.send_json({"type": "interrupt", "utteranceUntilInterrupt": first_tok["token"]})
+
+            # Test DTMF key 2 -> live bilingual switch to vi-VN
+            ws.send_json({"type": "dtmf", "digit": "2"})
+            saw_lang = False
+            saw_ack = False
+            for _ in range(25):
+                frame = ws.receive_json()
+                if frame["type"] == "language" and frame["ttsLanguage"] == "vi-VN":
+                    saw_lang = True
+                elif frame["type"] == "text" and frame["last"] and "tiếng Việt" in frame["token"]:
+                    saw_ack = True
+                    break
+            self.assertTrue(saw_lang, "Expected Twilio ConversationRelay language control frame for vi-VN")
+            self.assertTrue(saw_ack, "Expected Vietnamese confirmation utterance after DTMF 2")
+
+        saved = main_mod.store.get_call("CA_TEST_RELAY_01")
+        self.assertIsNotNone(saved)
+        assert saved is not None
+        self.assertEqual(saved["status"], "ended")
+        self.assertEqual(saved["language"], "vi-VN")
+        self.assertGreaterEqual(saved["barge_in_count"], 1)
+        self.assertIsNotNone(saved["sizing"])
+
+    def test_bilingual_vietnamese_single_utterance_switch_and_size(self) -> None:
+        r = self.client.post(
+            "/api/simulate/turn",
+            json={
+                "text": "Chuyen sang tieng Viet, nha toi o Ho Chi Minh City hoa don dien 8 trieu moi thang va can pin 6 gio."
+            },
+        )
+        self.assertEqual(r.status_code, 200)
+        d = r.json()
+        self.assertEqual(d["language"], "vi-VN")
+        self.assertIsNotNone(d["sizing"])
+        self.assertEqual(d["sizing"]["region"]["key"], "hcmc")
+        self.assertEqual(d["sizing"]["financials"]["currency"], "VND")
+        self.assertGreater(d["sizing"]["sizing"]["bess_kwh"], 0)
+        self.assertIn("tiếng Việt", d["reply"])
+
+
+if __name__ == "__main__":
+    unittest.main()
