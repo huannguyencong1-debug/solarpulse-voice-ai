@@ -6,4 +6,5 @@ python-dotenv==1.0.1
 httpx==0.28.1
 openai==1.58.1
 python-multipart==0.0.20
+sentry-sdk>=2.25.0
 pytest==8.3.4

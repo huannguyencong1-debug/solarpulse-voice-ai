@@ -11,7 +11,16 @@ import time
 from typing import Any
 
 from openai import AsyncOpenAI
+import sentry_sdk
+from sentry_sdk.consts import SPANDATA
 
+from app.sentry_tracing import (
+    compact_tool_result_for_llm,
+    record_chat_metrics,
+    trace_chat_call,
+    trace_execute_tool,
+    trace_invoke_agent,
+)
 from app.solar_engine import calculate_solar_bess_system, format_currency_short, resolve_region
 from app.solar_irradiance import fetch_live_solar_irradiance
 from app.storage import SolarPulseStore
@@ -457,130 +466,232 @@ class CallSessionAgent:
 
         client = await self._resolve_llm_client()
         if client is None:
-            return await self._handle_offline_fallback(
-                user_text,
-                t0=t0,
-                on_token=on_token,
-                on_tool_event=on_tool_event,
-                on_language_switch=on_language_switch,
-                on_handoff=on_handoff,
-            )
+            with trace_invoke_agent(
+                call_sid=self.call_sid,
+                model="offline-deterministic",
+                user_text=user_text,
+                language=self.language,
+                channel="simulator_offline",
+            ) as agent_span:
+                reply, ttft_ms = await self._handle_offline_fallback(
+                    user_text,
+                    t0=t0,
+                    on_token=on_token,
+                    on_tool_event=on_tool_event,
+                    on_language_switch=on_language_switch,
+                    on_handoff=on_handoff,
+                )
+                agent_span.set_attribute(SPANDATA.GEN_AI_RESPONSE_TEXT, reply[:2000])
+                agent_span.set_attribute("solarpulse.ttft_ms", ttft_ms)
+                return reply, ttft_ms
 
         ttft_ms = 0.0
         final_reply_parts: list[str] = []
         effort = (os.getenv("LLM_REASONING_EFFORT") or "").strip()
+        total_in_tokens = 0
+        total_out_tokens = 0
 
-        # Allow up to 3 tool-call rounds before final spoken response
-        for _ in range(4):
-            req_kwargs: dict[str, Any] = {
-                "model": self.llm_model,
-                "messages": self.messages,
-                "tools": TOOLS_SCHEMA,
-                "tool_choice": "auto",
-                "stream": True,
-                "temperature": 0.3,
-                "max_tokens": 512,
-            }
-            if effort:
-                req_kwargs["reasoning_effort"] = effort
-            stream = await client.chat.completions.create(**req_kwargs)
-            text_buf: list[str] = []
-            tool_calls_acc: dict[int, dict[str, Any]] = {}
+        with trace_invoke_agent(
+            call_sid=self.call_sid,
+            model=self.llm_model,
+            user_text=user_text,
+            language=self.language,
+            channel="voice_ai",
+        ) as agent_span:
+            try:
+                # Allow up to 3 tool-call rounds before final spoken response
+                for round_idx in range(4):
+                    req_kwargs: dict[str, Any] = {
+                        "model": self.llm_model,
+                        "messages": self.messages,
+                        "tools": TOOLS_SCHEMA,
+                        "tool_choice": "auto",
+                        "stream": True,
+                        "stream_options": {"include_usage": True},
+                        "temperature": 0.3,
+                        "max_tokens": 512,
+                    }
+                    if effort:
+                        req_kwargs["reasoning_effort"] = effort
 
-            async for chunk in stream:
-                if not chunk.choices:
-                    continue
-                delta = chunk.choices[0].delta
-                if delta.content:
-                    clean = normalize_spoken_units(delta.content, self.language)
-                    if clean:
-                        if ttft_ms == 0.0:
-                            ttft_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-                        text_buf.append(clean)
-                        final_reply_parts.append(clean)
-                        await on_token(clean)
-                if delta.tool_calls:
-                    for tc in delta.tool_calls:
-                        idx = tc.index
-                        entry = tool_calls_acc.setdefault(
-                            idx, {"id": tc.id or f"call_{idx}", "name": "", "arguments": "", "extra_content": None}
+                    text_buf: list[str] = []
+                    tool_calls_acc: dict[int, dict[str, Any]] = {}
+                    round_usage: Any | None = None
+                    round_resp_model: str | None = None
+                    round_t0 = time.perf_counter()
+                    round_ttft_ms = 0.0
+
+                    # Strictly close gen_ai.chat span BEFORE running any tool (sibling spans!)
+                    with trace_chat_call(
+                        call_sid=self.call_sid,
+                        model=self.llm_model,
+                        messages=self.messages,
+                        reasoning_effort=effort,
+                        round_idx=round_idx,
+                    ) as chat_span:
+                        try:
+                            stream = await client.chat.completions.create(**req_kwargs)
+                            async for chunk in stream:
+                                if getattr(chunk, "model", None):
+                                    round_resp_model = str(chunk.model)
+                                if getattr(chunk, "usage", None):
+                                    round_usage = chunk.usage
+                                if not chunk.choices:
+                                    continue
+                                delta = chunk.choices[0].delta
+                                if delta.content:
+                                    clean = normalize_spoken_units(delta.content, self.language)
+                                    if clean:
+                                        if ttft_ms == 0.0:
+                                            ttft_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                                        if round_ttft_ms == 0.0:
+                                            round_ttft_ms = round((time.perf_counter() - round_t0) * 1000.0, 1)
+                                        text_buf.append(clean)
+                                        final_reply_parts.append(clean)
+                                        await on_token(clean)
+                                if delta.tool_calls:
+                                    if round_ttft_ms == 0.0:
+                                        round_ttft_ms = round((time.perf_counter() - round_t0) * 1000.0, 1)
+                                    for tc in delta.tool_calls:
+                                        idx = tc.index
+                                        entry = tool_calls_acc.setdefault(
+                                            idx,
+                                            {
+                                                "id": tc.id or f"call_{idx}",
+                                                "name": "",
+                                                "arguments": "",
+                                                "extra_content": None,
+                                            },
+                                        )
+                                        if tc.id:
+                                            entry["id"] = tc.id
+                                        if tc.function and tc.function.name:
+                                            entry["name"] += tc.function.name
+                                        if tc.function and tc.function.arguments:
+                                            entry["arguments"] += tc.function.arguments
+                                        # Preserve Gemini 3/4 Vertex AI thought_signature unless explicitly disabled in diagnostic test
+                                        if os.getenv("SOLARPULSE_DROP_THOUGHT_SIG", "0") != "1":
+                                            tc_extra = (getattr(tc, "model_extra", None) or {}).get("extra_content")
+                                            if tc_extra and not entry["extra_content"]:
+                                                entry["extra_content"] = tc_extra
+                        except Exception as exc:
+                            chat_span.set_attribute("error.type", type(exc).__name__)
+                            sentry_sdk.capture_exception(exc)
+                            raise
+                        finally:
+                            ordered_preview = [
+                                {"id": tool_calls_acc[i]["id"], "name": tool_calls_acc[i]["name"], "arguments": tool_calls_acc[i]["arguments"]}
+                                for i in sorted(tool_calls_acc)
+                            ]
+                            record_chat_metrics(
+                                chat_span,
+                                usage=round_usage,
+                                ttft_ms=round_ttft_ms,
+                                response_text="".join(text_buf).strip(),
+                                tool_calls=ordered_preview,
+                                response_model=round_resp_model,
+                            )
+                            if round_usage is not None:
+                                total_in_tokens += int(getattr(round_usage, "prompt_tokens", 0) or 0)
+                                total_out_tokens += int(getattr(round_usage, "completion_tokens", 0) or 0)
+
+                    if not tool_calls_acc:
+                        full_reply = "".join(final_reply_parts).strip()
+                        if full_reply:
+                            self.messages.append({"role": "assistant", "content": full_reply})
+                        agent_span.set_attribute(SPANDATA.GEN_AI_RESPONSE_TEXT, full_reply[:2000])
+                        agent_span.set_attribute(SPANDATA.GEN_AI_USAGE_INPUT_TOKENS, total_in_tokens)
+                        agent_span.set_attribute(SPANDATA.GEN_AI_USAGE_OUTPUT_TOKENS, total_out_tokens)
+                        agent_span.set_attribute(SPANDATA.GEN_AI_USAGE_TOTAL_TOKENS, total_in_tokens + total_out_tokens)
+                        agent_span.set_attribute("solarpulse.ttft_ms", ttft_ms)
+                        return full_reply, ttft_ms
+
+                    # Append assistant tool-call message and execute tools as sibling spans
+                    ordered_calls = [tool_calls_acc[i] for i in sorted(tool_calls_acc)]
+                    serialized_calls: list[dict[str, Any]] = []
+                    for c in ordered_calls:
+                        tc_obj: dict[str, Any] = {
+                            "id": c["id"],
+                            "type": "function",
+                            "function": {"name": c["name"], "arguments": c["arguments"]},
+                        }
+                        if c.get("extra_content"):
+                            tc_obj["extra_content"] = c["extra_content"]
+                        serialized_calls.append(tc_obj)
+                    self.messages.append(
+                        {
+                            "role": "assistant",
+                            "content": "".join(text_buf).strip() or None,
+                            "tool_calls": serialized_calls,
+                        }
+                    )
+                    for c in ordered_calls:
+                        try:
+                            parsed_args = json.loads(c["arguments"] or "{}")
+                        except json.JSONDecodeError:
+                            parsed_args = {}
+                        # Spoken progress cushion before live external solar lookup so caller never hears dead air
+                        if c["name"] == "calculate_solar_bess_system" and not final_reply_parts:
+                            cue = (
+                                "Anh chị đợi em một giây để em tra bức xạ mặt trời và kiểm tra tải mái nhé. "
+                                if self.language == "vi-VN"
+                                else "One second while I pull live solar irradiance and check your roof and electrical panel. "
+                            )
+                            if ttft_ms == 0.0:
+                                ttft_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                            final_reply_parts.append(cue)
+                            await on_token(cue)
+                        t_tool = time.perf_counter()
+                        with trace_execute_tool(
+                            call_sid=self.call_sid,
+                            tool_name=c["name"],
+                            tool_call_id=c["id"],
+                            args=parsed_args,
+                        ) as tool_span:
+                            tool_result = await self.execute_tool(
+                                c["name"],
+                                parsed_args,
+                                on_language_switch=on_language_switch,
+                                on_handoff=on_handoff,
+                            )
+                            tool_ms = round((time.perf_counter() - t_tool) * 1000.0, 1)
+                            if isinstance(tool_result, dict):
+                                tool_result.setdefault("_exec_ms", tool_ms)
+                            raw_json = json.dumps(tool_result, default=str)
+                            llm_tool_payload = compact_tool_result_for_llm(c["name"], tool_result)
+                            sent_json = json.dumps(llm_tool_payload, default=str)
+                            tool_span.set_attribute(SPANDATA.GEN_AI_TOOL_OUTPUT, sent_json[:4000])
+                            tool_span.set_attribute("solarpulse.tool_exec_ms", tool_ms)
+                            tool_span.set_attribute("solarpulse.tool_payload_bytes_raw", len(raw_json))
+                            tool_span.set_attribute("solarpulse.tool_payload_bytes_sent", len(sent_json))
+                            if len(raw_json) > 0:
+                                tool_span.set_attribute(
+                                    "solarpulse.tool_payload_saved_pct",
+                                    round((1.0 - len(sent_json) / len(raw_json)) * 100.0, 1),
+                                )
+                        if on_tool_event:
+                            await on_tool_event(c["name"], parsed_args, tool_result)
+                        self.messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": c["id"],
+                                "content": sent_json,
+                            }
                         )
-                        if tc.id:
-                            entry["id"] = tc.id
-                        if tc.function and tc.function.name:
-                            entry["name"] += tc.function.name
-                        if tc.function and tc.function.arguments:
-                            entry["arguments"] += tc.function.arguments
-                        # Preserve Gemini 3/4 Vertex AI thought_signature for multi-turn tool calls
-                        tc_extra = (getattr(tc, "model_extra", None) or {}).get("extra_content")
-                        if tc_extra and not entry["extra_content"]:
-                            entry["extra_content"] = tc_extra
 
-            if not tool_calls_acc:
                 full_reply = "".join(final_reply_parts).strip()
                 if full_reply:
                     self.messages.append({"role": "assistant", "content": full_reply})
+                agent_span.set_attribute(SPANDATA.GEN_AI_RESPONSE_TEXT, full_reply[:2000])
+                agent_span.set_attribute(SPANDATA.GEN_AI_USAGE_INPUT_TOKENS, total_in_tokens)
+                agent_span.set_attribute(SPANDATA.GEN_AI_USAGE_OUTPUT_TOKENS, total_out_tokens)
+                agent_span.set_attribute(SPANDATA.GEN_AI_USAGE_TOTAL_TOKENS, total_in_tokens + total_out_tokens)
+                agent_span.set_attribute("solarpulse.ttft_ms", ttft_ms)
                 return full_reply, ttft_ms
-
-            # Append assistant tool-call message and execute tools deterministically
-            ordered_calls = [tool_calls_acc[i] for i in sorted(tool_calls_acc)]
-            serialized_calls: list[dict[str, Any]] = []
-            for c in ordered_calls:
-                tc_obj: dict[str, Any] = {
-                    "id": c["id"],
-                    "type": "function",
-                    "function": {"name": c["name"], "arguments": c["arguments"]},
-                }
-                if c.get("extra_content"):
-                    tc_obj["extra_content"] = c["extra_content"]
-                serialized_calls.append(tc_obj)
-            self.messages.append(
-                {
-                    "role": "assistant",
-                    "content": "".join(text_buf).strip() or None,
-                    "tool_calls": serialized_calls,
-                }
-            )
-            for c in ordered_calls:
-                try:
-                    parsed_args = json.loads(c["arguments"] or "{}")
-                except json.JSONDecodeError:
-                    parsed_args = {}
-                # Spoken progress cushion before live external solar lookup so caller never hears dead air
-                if c["name"] == "calculate_solar_bess_system" and not final_reply_parts:
-                    cue = (
-                        "Anh chị đợi em một giây để em tra bức xạ mặt trời và kiểm tra tải mái nhé. "
-                        if self.language == "vi-VN"
-                        else "One second while I pull live solar irradiance and check your roof and electrical panel. "
-                    )
-                    if ttft_ms == 0.0:
-                        ttft_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-                    final_reply_parts.append(cue)
-                    await on_token(cue)
-                t_tool = time.perf_counter()
-                tool_result = await self.execute_tool(
-                    c["name"],
-                    parsed_args,
-                    on_language_switch=on_language_switch,
-                    on_handoff=on_handoff,
-                )
-                tool_ms = round((time.perf_counter() - t_tool) * 1000.0, 1)
-                if isinstance(tool_result, dict):
-                    tool_result.setdefault("_exec_ms", tool_ms)
-                if on_tool_event:
-                    await on_tool_event(c["name"], parsed_args, tool_result)
-                self.messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": c["id"],
-                        "content": json.dumps(tool_result),
-                    }
-                )
-
-        full_reply = "".join(final_reply_parts).strip()
-        if full_reply:
-            self.messages.append({"role": "assistant", "content": full_reply})
-        return full_reply, ttft_ms
+            except asyncio.CancelledError:
+                agent_span.set_attribute("solarpulse.barge_in_aborted", True)
+                agent_span.set_attribute("solarpulse.aborted_after_chars", len("".join(final_reply_parts)))
+                raise
 
     async def _handle_offline_fallback(
         self,

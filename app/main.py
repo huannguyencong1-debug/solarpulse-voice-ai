@@ -31,6 +31,7 @@ from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 
 from app.brief_renderer import render_engineering_brief_html
+from app.sentry_tracing import init_sentry, is_sentry_enabled
 from app.solar_engine import calculate_solar_bess_system
 from app.solar_irradiance import warm_irradiance_cache
 from app.storage import SolarPulseStore
@@ -38,6 +39,7 @@ from app.twilio_service import TwilioService
 from app.voice_agent import CallSessionAgent
 
 load_dotenv()
+init_sentry()
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 PUBLIC_HOST = os.getenv("PUBLIC_HOST", "").strip()
@@ -223,6 +225,8 @@ async def health() -> dict[str, Any]:
         "llm_configured": _is_llm_configured(),
         "llm_provider": "vertex_ai_keyless" if (not os.getenv("LLM_API_KEY", "").strip() and os.getenv("VERTEX_PROJECT_ID", "").strip()) else ("api_key" if _is_llm_configured() else "offline_deterministic"),
         "llm_model": LLM_MODEL,
+        "sentry_enabled": is_sentry_enabled(),
+        "compact_tool_json": os.getenv("COMPACT_TOOL_JSON", "true").lower() != "false",
         "outbound_calls_today": store.count_outbound_today(),
         "outbound_daily_limit": daily_limit,
         "allowed_outbound_prefixes": list(twilio_svc.allowed_outbound_prefixes),

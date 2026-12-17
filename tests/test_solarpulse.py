@@ -10,6 +10,7 @@ import unittest
 from fastapi.testclient import TestClient
 
 from app import main as main_mod
+from app.sentry_tracing import compact_tool_result_for_llm
 from app.solar_engine import calculate_solar_bess_system
 from app.storage import SolarPulseStore
 from app.voice_agent import sanitize_spoken_chunk
@@ -95,6 +96,25 @@ class TestSolarEngine(unittest.TestCase):
 
     def test_spoken_sanitizer_removes_markdown(self) -> None:
         self.assertEqual(sanitize_spoken_chunk("**8.6 kWp** `system`\n#1"), "8.6 kWp system 1")
+
+    def test_sentry_tool_payload_compaction_reduces_llm_tokens(self) -> None:
+        import json as _json
+
+        full = calculate_solar_bess_system(
+            location="San Jose, CA",
+            monthly_bill=380.0,
+            roof_area_m2=35.0,
+            roof_type="flat concrete",
+            backup_hours=12.0,
+            main_panel_amps=100,
+        )
+        compact = compact_tool_result_for_llm("calculate_solar_bess_system", full)
+        raw_bytes = len(_json.dumps(full))
+        compact_bytes = len(_json.dumps(compact))
+        self.assertLess(compact_bytes, raw_bytes * 0.50, "Expected >50% tool JSON reduction for voice LLM")
+        self.assertEqual(compact["sizing"]["pv_kwp"], full["sizing"]["pv_kwp"])
+        self.assertEqual(compact["compliance"]["nec_status"], "LINE_SIDE_TAP_OR_DERATE")
+        self.assertEqual(compact["compliance"]["asce7_status"], "PE_STRUCTURAL_REVIEW")
 
 
 class TestStorageAndScheduler(unittest.TestCase):

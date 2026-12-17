@@ -11,6 +11,8 @@ from typing import Any
 
 import httpx
 
+from app.sentry_tracing import trace_subspan
+
 MONTH_LABELS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 DAYS_IN_MONTH = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
 
@@ -168,14 +170,17 @@ async def fetch_live_solar_irradiance(location: str, default_psh: float) -> dict
         async with httpx.AsyncClient(follow_redirects=True) as client:
             # Fast-path known metros without street numbers (saves 300-1500 ms geocoder roundtrip)
             has_street_num = any(ch.isdigit() for ch in cache_key.split(" ")[0])
+            skip_fast_path = os.getenv("SOLARPULSE_DISABLE_METRO_FASTPATH", "0") == "1"
             geo = None
-            if not has_street_num:
+            if not has_street_num and not skip_fast_path:
                 for k, v in _KNOWN_COORDS.items():
                     if k in cache_key:
                         geo = v
                         break
             if geo is None:
-                geo = await _geocode_location(client, location)
+                with trace_subspan("http.client", "geocode_address", {"solarpulse.query": location[:120]}) as g_sp:
+                    geo = await _geocode_location(client, location)
+                    g_sp.set_attribute("solarpulse.geocode_hit", geo is not None)
             if geo is None:
                 lat, lon, resolved_name = _fallback_coords(location)
             else:
@@ -183,18 +188,24 @@ async def fetch_live_solar_irradiance(location: str, default_psh: float) -> dict
 
             # Query the most recent completed full calendar year of satellite/reanalysis irradiance
             target_year = min(datetime.now(timezone.utc).year - 1, 2025)
-            resp = await client.get(
-                "https://archive-api.open-meteo.com/v1/archive",
-                params={
-                    "latitude": round(lat, 4),
-                    "longitude": round(lon, 4),
-                    "start_date": f"{target_year}-01-01",
-                    "end_date": f"{target_year}-12-31",
-                    "daily": "shortwave_radiation_sum",
-                    "timezone": "UTC",
-                },
-                timeout=httpx.Timeout(2.2, connect=1.0),
-            )
+            with trace_subspan(
+                "http.client",
+                "open_meteo.satellite_archive",
+                {"solarpulse.lat": round(lat, 4), "solarpulse.lon": round(lon, 4), "solarpulse.year": target_year},
+            ) as om_sp:
+                resp = await client.get(
+                    "https://archive-api.open-meteo.com/v1/archive",
+                    params={
+                        "latitude": round(lat, 4),
+                        "longitude": round(lon, 4),
+                        "start_date": f"{target_year}-01-01",
+                        "end_date": f"{target_year}-12-31",
+                        "daily": "shortwave_radiation_sum",
+                        "timezone": "UTC",
+                    },
+                    timeout=httpx.Timeout(2.2, connect=1.0),
+                )
+                om_sp.set_attribute("http.response.status_code", resp.status_code)
             if resp.status_code == 200:
                 daily = (resp.json() or {}).get("daily") or {}
                 dates = daily.get("time") or []
