@@ -42,7 +42,7 @@ def init_sentry() -> bool:
     sentry_sdk.init(
         dsn=dsn,
         traces_sample_rate=float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "1.0") or "1.0"),
-        send_default_pii=True,
+        data_collection={"gen_ai": {"inputs": True, "outputs": True}},
         environment=os.getenv("SENTRY_ENVIRONMENT", "production"),
         release=os.getenv("SENTRY_RELEASE", "solarpulse-ai@2.1.0"),
         # Disable auto OpenAI spans so our explicit gen_ai.chat spans (with Vertex AI

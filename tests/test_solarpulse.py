@@ -376,6 +376,37 @@ class TestFastAPIAndConversationRelayWS(unittest.TestCase):
         assert saved is not None
         self.assertGreaterEqual(len(saved["handoffs"]), 1)
 
+    def test_sentry_v3_init_and_payload_compaction(self) -> None:
+        import json
+        from app.sentry_tracing import compact_tool_result_for_llm, init_sentry
+
+        # Verify sentry-sdk 3.1+ init succeeds cleanly with valid options (no deprecated send_default_pii)
+        old_dsn = os.environ.get("SENTRY_DSN")
+        try:
+            os.environ["SENTRY_DSN"] = "https://00000000000000000000000000000000@o1.ingest.us.sentry.io/1"
+            self.assertTrue(init_sentry())
+        finally:
+            if old_dsn is None:
+                os.environ.pop("SENTRY_DSN", None)
+            else:
+                os.environ["SENTRY_DSN"] = old_dsn
+            init_sentry()
+
+        full = calculate_solar_bess_system(
+            location="San Jose, CA",
+            monthly_bill=420,
+            roof_area_m2=35,
+            roof_type="flat_concrete",
+            main_panel_amps=100,
+            backup_hours=12,
+        )
+        compact = compact_tool_result_for_llm("calculate_solar_bess_system", full)
+        raw_len = len(json.dumps(full))
+        comp_len = len(json.dumps(compact))
+        self.assertLess(comp_len, raw_len * 0.5)
+        self.assertEqual(compact["sizing"]["pv_kwp"], full["sizing"]["pv_kwp"])
+        self.assertEqual(compact["compliance"]["nec_status"], full["engineering_compliance"]["electrical"]["status"])
+
 
 if __name__ == "__main__":
     unittest.main()
