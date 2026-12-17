@@ -13,9 +13,11 @@ from typing import Any
 from openai import AsyncOpenAI
 import sentry_sdk
 from sentry_sdk.consts import SPANDATA
+from sentry_sdk.traces import SpanStatus
 
 from app.sentry_tracing import (
     compact_tool_result_for_llm,
+    mark_span_error,
     record_chat_metrics,
     trace_chat_call,
     trace_execute_tool,
@@ -575,7 +577,8 @@ class CallSessionAgent:
                                             if tc_extra and not entry["extra_content"]:
                                                 entry["extra_content"] = tc_extra
                         except Exception as exc:
-                            chat_span.set_attribute("error.type", type(exc).__name__)
+                            mark_span_error(chat_span, exc)
+                            mark_span_error(agent_span, exc)
                             sentry_sdk.capture_exception(exc)
                             raise
                         finally:
@@ -600,9 +603,10 @@ class CallSessionAgent:
                         if full_reply:
                             self.messages.append({"role": "assistant", "content": full_reply})
                         agent_span.set_attribute(SPANDATA.GEN_AI_RESPONSE_TEXT, full_reply[:2000])
-                        agent_span.set_attribute(SPANDATA.GEN_AI_USAGE_INPUT_TOKENS, total_in_tokens)
-                        agent_span.set_attribute(SPANDATA.GEN_AI_USAGE_OUTPUT_TOKENS, total_out_tokens)
-                        agent_span.set_attribute(SPANDATA.GEN_AI_USAGE_TOTAL_TOKENS, total_in_tokens + total_out_tokens)
+                        # Keep token totals on custom attrs (gen_ai.usage.* lives solely on gen_ai.chat spans to prevent 2x aggregation)
+                        agent_span.set_attribute("solarpulse.turn_input_tokens", total_in_tokens)
+                        agent_span.set_attribute("solarpulse.turn_output_tokens", total_out_tokens)
+                        agent_span.set_attribute("solarpulse.turn_total_tokens", total_in_tokens + total_out_tokens)
                         agent_span.set_attribute("solarpulse.ttft_ms", ttft_ms)
                         return full_reply, ttft_ms
 
@@ -660,7 +664,10 @@ class CallSessionAgent:
                             raw_json = json.dumps(tool_result, default=str)
                             llm_tool_payload = compact_tool_result_for_llm(c["name"], tool_result)
                             sent_json = json.dumps(llm_tool_payload, default=str)
+                            tool_span.set_attribute(SPANDATA.GEN_AI_TOOL_CALL_RESULT, sent_json[:4000])
                             tool_span.set_attribute(SPANDATA.GEN_AI_TOOL_OUTPUT, sent_json[:4000])
+                            if isinstance(tool_result, dict) and tool_result.get("error"):
+                                tool_span.status = SpanStatus.ERROR
                             tool_span.set_attribute("solarpulse.tool_exec_ms", tool_ms)
                             tool_span.set_attribute("solarpulse.tool_payload_bytes_raw", len(raw_json))
                             tool_span.set_attribute("solarpulse.tool_payload_bytes_sent", len(sent_json))
@@ -683,9 +690,9 @@ class CallSessionAgent:
                 if full_reply:
                     self.messages.append({"role": "assistant", "content": full_reply})
                 agent_span.set_attribute(SPANDATA.GEN_AI_RESPONSE_TEXT, full_reply[:2000])
-                agent_span.set_attribute(SPANDATA.GEN_AI_USAGE_INPUT_TOKENS, total_in_tokens)
-                agent_span.set_attribute(SPANDATA.GEN_AI_USAGE_OUTPUT_TOKENS, total_out_tokens)
-                agent_span.set_attribute(SPANDATA.GEN_AI_USAGE_TOTAL_TOKENS, total_in_tokens + total_out_tokens)
+                agent_span.set_attribute("solarpulse.turn_input_tokens", total_in_tokens)
+                agent_span.set_attribute("solarpulse.turn_output_tokens", total_out_tokens)
+                agent_span.set_attribute("solarpulse.turn_total_tokens", total_in_tokens + total_out_tokens)
                 agent_span.set_attribute("solarpulse.ttft_ms", ttft_ms)
                 return full_reply, ttft_ms
             except asyncio.CancelledError:
