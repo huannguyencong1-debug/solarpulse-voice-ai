@@ -137,11 +137,14 @@ class TestFastAPIAndConversationRelayWS(unittest.TestCase):
         self._tmpdir = tempfile.TemporaryDirectory()
         self._orig_store = main_mod.store
         self._orig_key = os.environ.get("LLM_API_KEY")
+        self._orig_vertex = os.environ.get("VERTEX_PROJECT_ID")
         self._orig_offline_solar = os.environ.get("SOLARPULSE_OFFLINE_SOLAR")
         os.environ["LLM_API_KEY"] = ""  # force deterministic offline fallback for unit tests
+        os.environ["VERTEX_PROJECT_ID"] = ""
         os.environ["SOLARPULSE_OFFLINE_SOLAR"] = "1"  # deterministic fast irradiance in unit tests
         main_mod.store = SolarPulseStore(Path(self._tmpdir.name) / "api_test.db")
         main_mod.sim_agents.clear()
+        main_mod._sim_rate_hits.clear()
         self.client = TestClient(main_mod.app)
 
     def tearDown(self) -> None:
@@ -150,6 +153,10 @@ class TestFastAPIAndConversationRelayWS(unittest.TestCase):
             os.environ.pop("LLM_API_KEY", None)
         else:
             os.environ["LLM_API_KEY"] = self._orig_key
+        if self._orig_vertex is None:
+            os.environ.pop("VERTEX_PROJECT_ID", None)
+        else:
+            os.environ["VERTEX_PROJECT_ID"] = self._orig_vertex
         if self._orig_offline_solar is None:
             os.environ.pop("SOLARPULSE_OFFLINE_SOLAR", None)
         else:

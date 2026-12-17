@@ -477,7 +477,7 @@
             <div class="ticket" style="border-color:#ef4444;">
               <div style="display:flex;justify-content:space-between;font-weight:700;color:#fca5a5;">
                 <span>PE HANDOFF ${escHtml(h.ticket_id)} (${escHtml((h.urgency || "high").toUpperCase())})</span>
-                <span>${escHtml((h.status || "").replace("_", " "))}</span>
+                <span>${escHtml((h.status || "").replace(/_/g, " "))}</span>
               </div>
               <div style="color:#e2e8f0;margin-top:3px;">${escHtml(h.reason)}</div>
               <div style="color:#94a3b8;font-size:11px;margin-top:2px;">Caller: ${escHtml(h.caller_name)} · ${escHtml(h.engineer_notes || "")}</div>

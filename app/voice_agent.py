@@ -231,12 +231,14 @@ class CallSessionAgent:
         llm_model: str,
         language: str = "en-US",
         public_base_url: str = "",
+        llm_client_factory: Callable[[], Awaitable[AsyncOpenAI | None]] | None = None,
     ) -> None:
         self.call_sid = call_sid
         self.caller_phone = caller_phone
         self.store = store
         self.twilio_svc = twilio_svc
         self.llm_client = llm_client
+        self.llm_client_factory = llm_client_factory
         self.llm_model = llm_model
         self.language = language
         self.public_base_url = public_base_url.rstrip("/")
@@ -432,9 +434,13 @@ class CallSessionAgent:
 
         return {"error": f"Unknown tool: {name}"}
 
-    def _has_real_llm(self) -> bool:
-        key = (os.getenv("LLM_API_KEY") or "").strip()
-        return bool(self.llm_client is not None and key and not key.startswith("sk-or-gemini") and key != "missing")
+    async def _resolve_llm_client(self) -> AsyncOpenAI | None:
+        if self.llm_client_factory is not None:
+            client = await self.llm_client_factory()
+            if client is not None:
+                self.llm_client = client
+                return client
+        return self.llm_client
 
     async def handle_user_prompt(
         self,
@@ -449,7 +455,8 @@ class CallSessionAgent:
         t0 = time.perf_counter()
         self.messages.append({"role": "user", "content": user_text})
 
-        if not self._has_real_llm():
+        client = await self._resolve_llm_client()
+        if client is None:
             return await self._handle_offline_fallback(
                 user_text,
                 t0=t0,
@@ -461,18 +468,22 @@ class CallSessionAgent:
 
         ttft_ms = 0.0
         final_reply_parts: list[str] = []
+        effort = (os.getenv("LLM_REASONING_EFFORT") or "").strip()
 
         # Allow up to 3 tool-call rounds before final spoken response
         for _ in range(4):
-            stream = await self.llm_client.chat.completions.create(  # type: ignore[union-attr]
-                model=self.llm_model,
-                messages=self.messages,
-                tools=TOOLS_SCHEMA,
-                tool_choice="auto",
-                stream=True,
-                temperature=0.3,
-                max_tokens=230,
-            )
+            req_kwargs: dict[str, Any] = {
+                "model": self.llm_model,
+                "messages": self.messages,
+                "tools": TOOLS_SCHEMA,
+                "tool_choice": "auto",
+                "stream": True,
+                "temperature": 0.3,
+                "max_tokens": 512,
+            }
+            if effort:
+                req_kwargs["reasoning_effort"] = effort
+            stream = await client.chat.completions.create(**req_kwargs)
             text_buf: list[str] = []
             tool_calls_acc: dict[int, dict[str, str]] = {}
 

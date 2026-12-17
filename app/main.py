@@ -13,6 +13,7 @@ Key capabilities:
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,7 @@ from xml.sax.saxutils import quoteattr
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+import httpx
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 
@@ -44,24 +46,78 @@ VOICE_NAME_EN = os.getenv("VOICE_NAME", "Google.en-US-Journey-F").strip()
 VOICE_NAME_VI = os.getenv("VOICE_NAME_VI", "Google.vi-VN-Wavenet-A").strip()
 LLM_MODEL = os.getenv("LLM_MODEL", "gemini-2.5-flash").strip()
 
-app = FastAPI(title="SolarPulse AI — Twilio Voice AI Solar & BESS Engineering Concierge")
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    asyncio.create_task(warm_irradiance_cache())
+    yield
+
+
+app = FastAPI(
+    title="SolarPulse AI — Twilio Voice AI Solar & BESS Engineering Concierge",
+    lifespan=_lifespan,
+)
 store = SolarPulseStore()
 twilio_svc = TwilioService()
 
+# Cached Google Cloud Run keyless Vertex AI OAuth2 token (zero API keys stored!)
+_vertex_token_cache: dict[str, Any] = {"token": "", "expires_at": 0.0}
+_sim_rate_hits: dict[str, list[float]] = {}
+_sim_daily_counter: dict[str, Any] = {"day": "", "count": 0}
 
-@app.on_event("startup")
-async def _startup_warm_solar_cache() -> None:
-    asyncio.create_task(warm_irradiance_cache())
 
-
-def _make_llm_client() -> AsyncOpenAI | None:
-    api_key = os.getenv("LLM_API_KEY", "").strip()
-    if not api_key or api_key == "missing" or api_key.startswith("sk-or-gemini"):
+def _vertex_base_url() -> str | None:
+    proj = os.getenv("VERTEX_PROJECT_ID", "").strip()
+    if not proj:
         return None
-    return AsyncOpenAI(
-        api_key=api_key,
-        base_url=os.getenv("LLM_BASE_URL") or None,
-    )
+    loc = os.getenv("VERTEX_LOCATION", "global").strip() or "global"
+    host = "aiplatform.googleapis.com" if loc == "global" else f"{loc}-aiplatform.googleapis.com"
+    return f"https://{host}/v1/projects/{proj}/locations/{loc}/endpoints/openapi"
+
+
+async def _get_vertex_access_token() -> str | None:
+    now = time.monotonic()
+    if _vertex_token_cache["token"] and now < _vertex_token_cache["expires_at"]:
+        return str(_vertex_token_cache["token"])
+    try:
+        async with httpx.AsyncClient() as client:
+            r = await client.get(
+                "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+                headers={"Metadata-Flavor": "Google"},
+                timeout=1.5,
+            )
+            if r.status_code == 200:
+                data = r.json()
+                tok = str(data.get("access_token") or "")
+                exp = float(data.get("expires_in") or 3600)
+                if tok:
+                    _vertex_token_cache["token"] = tok
+                    _vertex_token_cache["expires_at"] = now + max(60.0, exp - 300.0)
+                    return tok
+    except Exception:
+        return None
+    return None
+
+
+def _is_llm_configured() -> bool:
+    api_key = os.getenv("LLM_API_KEY", "").strip()
+    if api_key and api_key != "missing" and not api_key.startswith("sk-or-gemini"):
+        return True
+    return bool(os.getenv("VERTEX_PROJECT_ID", "").strip())
+
+
+async def _make_llm_client_async() -> AsyncOpenAI | None:
+    api_key = os.getenv("LLM_API_KEY", "").strip()
+    if api_key and api_key != "missing" and not api_key.startswith("sk-or-gemini"):
+        return AsyncOpenAI(
+            api_key=api_key,
+            base_url=os.getenv("LLM_BASE_URL") or None,
+        )
+    v_url = _vertex_base_url()
+    if v_url:
+        tok = await _get_vertex_access_token()
+        if tok:
+            return AsyncOpenAI(api_key=tok, base_url=v_url)
+    return None
 
 
 class DashboardHub:
@@ -159,7 +215,8 @@ async def health() -> dict[str, Any]:
         "service": "solarpulse-ai",
         "twilio_configured": twilio_svc.configured,
         "twilio_phone_number": twilio_svc.from_number if twilio_svc.configured else None,
-        "llm_configured": _make_llm_client() is not None,
+        "llm_configured": _is_llm_configured(),
+        "llm_provider": "vertex_ai_keyless" if (not os.getenv("LLM_API_KEY", "").strip() and os.getenv("VERTEX_PROJECT_ID", "").strip()) else ("api_key" if _is_llm_configured() else "offline_deterministic"),
         "llm_model": LLM_MODEL,
         "outbound_calls_today": store.count_outbound_today(),
         "outbound_daily_limit": daily_limit,
@@ -174,7 +231,7 @@ async def api_dashboard() -> dict[str, Any]:
         **store.get_dashboard_snapshot(),
         "twilio_configured": twilio_svc.configured,
         "twilio_phone_number": twilio_svc.from_number if twilio_svc.configured else None,
-        "llm_configured": _make_llm_client() is not None,
+        "llm_configured": _is_llm_configured(),
         "outbound_calls_today": store.count_outbound_today(),
         "outbound_daily_limit": daily_limit,
     }
@@ -233,6 +290,27 @@ async def api_outbound_call(req: OutboundCallRequest, request: Request) -> JSONR
 @app.post("/api/simulate/turn")
 async def api_simulate_turn(req: SimTurnRequest, request: Request) -> dict[str, Any]:
     """Browser-based turn simulator driving the exact same CallSessionAgent + Live Dashboard."""
+    # Lightweight per-IP & daily cap protecting live LLM credits on the public demo desk
+    client_ip = (
+        request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+        or (request.client.host if request.client else "unknown")
+    )
+    now_m = time.monotonic()
+    hits = [t for t in _sim_rate_hits.get(client_ip, []) if now_m - t < 3600.0]
+    max_per_hr = max(10, int(os.getenv("MAX_SIM_TURNS_PER_HOUR", "40") or "40"))
+    if len(hits) >= max_per_hr:
+        raise HTTPException(status_code=429, detail="Simulator hourly limit reached; please try again shortly.")
+    today_key = time.strftime("%Y-%m-%d", time.gmtime())
+    if _sim_daily_counter["day"] != today_key:
+        _sim_daily_counter["day"] = today_key
+        _sim_daily_counter["count"] = 0
+    max_daily_sim = max(50, int(os.getenv("MAX_SIM_TURNS_PER_DAY", "300") or "300"))
+    if _sim_daily_counter["count"] >= max_daily_sim:
+        raise HTTPException(status_code=429, detail="Daily simulator demo budget reached.")
+    hits.append(now_m)
+    _sim_rate_hits[client_ip] = hits
+    _sim_daily_counter["count"] += 1
+
     sid = req.session_id or f"SIM-{uuid.uuid4().hex[:8].upper()}"
     base_url = _resolve_public_base_url(request)
     agent = sim_agents.get(sid)
@@ -243,7 +321,8 @@ async def api_simulate_turn(req: SimTurnRequest, request: Request) -> dict[str, 
             caller_phone=req.caller_phone,
             store=store,
             twilio_svc=twilio_svc,
-            llm_client=_make_llm_client(),
+            llm_client=await _make_llm_client_async(),
+            llm_client_factory=_make_llm_client_async,
             llm_model=LLM_MODEL,
             language="en-US",
             public_base_url=base_url,
@@ -559,7 +638,8 @@ async def conversation_relay_ws(ws: WebSocket) -> None:
                     caller_phone=caller_phone,
                     store=store,
                     twilio_svc=twilio_svc,
-                    llm_client=_make_llm_client(),
+                    llm_client=await _make_llm_client_async(),
+                    llm_client_factory=_make_llm_client_async,
                     llm_model=LLM_MODEL,
                     language=init_lang,
                     public_base_url=pub_base,
@@ -577,7 +657,8 @@ async def conversation_relay_ws(ws: WebSocket) -> None:
                         caller_phone=caller_phone,
                         store=store,
                         twilio_svc=twilio_svc,
-                        llm_client=_make_llm_client(),
+                        llm_client=await _make_llm_client_async(),
+                        llm_client_factory=_make_llm_client_async,
                         llm_model=LLM_MODEL,
                     )
                 await cancel_active_response()
