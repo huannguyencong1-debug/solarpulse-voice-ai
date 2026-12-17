@@ -198,6 +198,11 @@ async def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
 
 
+@app.get("/favicon.ico")
+async def favicon() -> Response:
+    return Response(status_code=204)
+
+
 @app.get("/brief/{call_sid}", response_class=HTMLResponse)
 async def engineering_brief(call_sid: str) -> HTMLResponse:
     """Serves a mobile-first, print-to-PDF Engineering Dossier linked inside Twilio SMS."""

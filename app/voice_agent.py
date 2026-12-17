@@ -485,7 +485,7 @@ class CallSessionAgent:
                 req_kwargs["reasoning_effort"] = effort
             stream = await client.chat.completions.create(**req_kwargs)
             text_buf: list[str] = []
-            tool_calls_acc: dict[int, dict[str, str]] = {}
+            tool_calls_acc: dict[int, dict[str, Any]] = {}
 
             async for chunk in stream:
                 if not chunk.choices:
@@ -503,7 +503,7 @@ class CallSessionAgent:
                     for tc in delta.tool_calls:
                         idx = tc.index
                         entry = tool_calls_acc.setdefault(
-                            idx, {"id": tc.id or f"call_{idx}", "name": "", "arguments": ""}
+                            idx, {"id": tc.id or f"call_{idx}", "name": "", "arguments": "", "extra_content": None}
                         )
                         if tc.id:
                             entry["id"] = tc.id
@@ -511,6 +511,10 @@ class CallSessionAgent:
                             entry["name"] += tc.function.name
                         if tc.function and tc.function.arguments:
                             entry["arguments"] += tc.function.arguments
+                        # Preserve Gemini 3/4 Vertex AI thought_signature for multi-turn tool calls
+                        tc_extra = (getattr(tc, "model_extra", None) or {}).get("extra_content")
+                        if tc_extra and not entry["extra_content"]:
+                            entry["extra_content"] = tc_extra
 
             if not tool_calls_acc:
                 full_reply = "".join(final_reply_parts).strip()
@@ -520,18 +524,21 @@ class CallSessionAgent:
 
             # Append assistant tool-call message and execute tools deterministically
             ordered_calls = [tool_calls_acc[i] for i in sorted(tool_calls_acc)]
+            serialized_calls: list[dict[str, Any]] = []
+            for c in ordered_calls:
+                tc_obj: dict[str, Any] = {
+                    "id": c["id"],
+                    "type": "function",
+                    "function": {"name": c["name"], "arguments": c["arguments"]},
+                }
+                if c.get("extra_content"):
+                    tc_obj["extra_content"] = c["extra_content"]
+                serialized_calls.append(tc_obj)
             self.messages.append(
                 {
                     "role": "assistant",
                     "content": "".join(text_buf).strip() or None,
-                    "tool_calls": [
-                        {
-                            "id": c["id"],
-                            "type": "function",
-                            "function": {"name": c["name"], "arguments": c["arguments"]},
-                        }
-                        for c in ordered_calls
-                    ],
+                    "tool_calls": serialized_calls,
                 }
             )
             for c in ordered_calls:
