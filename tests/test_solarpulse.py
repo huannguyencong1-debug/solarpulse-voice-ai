@@ -44,11 +44,39 @@ class TestSolarEngine(unittest.TestCase):
             roof_area_m2=28.0,
             roof_type="flat concrete",
             backup_hours=0.0,
+            main_panel_amps=100,
         )
         self.assertTrue(res["sizing"]["roof_constrained"])
         self.assertLessEqual(res["sizing"]["required_roof_m2"], 28.5)
         self.assertTrue(any("caps the array" in w for w in res["engineering_warnings"]))
         self.assertTrue(any("NEM 3.0" in w for w in res["engineering_warnings"]))
+        # V2.0 PE compliance checks: ASCE 7 flat-roof ballast review + NEC 705.12 100A panel alert
+        self.assertEqual(res["engineering_compliance"]["structural"]["status"], "PE_STRUCTURAL_REVIEW")
+        self.assertGreater(res["engineering_compliance"]["structural"]["added_dead_load_psf"], 5.0)
+        self.assertEqual(res["engineering_compliance"]["electrical"]["status"], "LINE_SIDE_TAP_OR_DERATE")
+        self.assertTrue(any("NEC 705.12" in w for w in res["engineering_warnings"]))
+        self.assertEqual(len(res["production"]["monthly_generation_12"]), 12)
+        self.assertAlmostEqual(
+            sum(m["kwh"] for m in res["production"]["monthly_generation_12"]),
+            res["production"]["year1_generation_kwh"],
+            delta=15,
+        )
+
+    def test_standard_200a_panel_passes_nec_705_12_and_asce7(self) -> None:
+        res = calculate_solar_bess_system(
+            location="San Jose, CA",
+            monthly_bill=380.0,
+            roof_type="pitched shingle",
+            backup_hours=12.0,
+            main_panel_amps=200,
+        )
+        self.assertEqual(res["engineering_compliance"]["structural"]["status"], "PASS_STANDARD")
+        self.assertLessEqual(res["engineering_compliance"]["structural"]["added_dead_load_psf"], 4.0)
+        self.assertEqual(res["engineering_compliance"]["electrical"]["status"], "PASS_NEC_705_12")
+        self.assertLessEqual(
+            res["engineering_compliance"]["electrical"]["required_breaker_amps"],
+            res["engineering_compliance"]["electrical"]["max_120pct_breaker_amps"],
+        )
 
     def test_vietnam_hcmc_vnd_commercial(self) -> None:
         res = calculate_solar_bess_system(
@@ -109,7 +137,9 @@ class TestFastAPIAndConversationRelayWS(unittest.TestCase):
         self._tmpdir = tempfile.TemporaryDirectory()
         self._orig_store = main_mod.store
         self._orig_key = os.environ.get("LLM_API_KEY")
+        self._orig_offline_solar = os.environ.get("SOLARPULSE_OFFLINE_SOLAR")
         os.environ["LLM_API_KEY"] = ""  # force deterministic offline fallback for unit tests
+        os.environ["SOLARPULSE_OFFLINE_SOLAR"] = "1"  # deterministic fast irradiance in unit tests
         main_mod.store = SolarPulseStore(Path(self._tmpdir.name) / "api_test.db")
         main_mod.sim_agents.clear()
         self.client = TestClient(main_mod.app)
@@ -120,6 +150,10 @@ class TestFastAPIAndConversationRelayWS(unittest.TestCase):
             os.environ.pop("LLM_API_KEY", None)
         else:
             os.environ["LLM_API_KEY"] = self._orig_key
+        if self._orig_offline_solar is None:
+            os.environ.pop("SOLARPULSE_OFFLINE_SOLAR", None)
+        else:
+            os.environ["SOLARPULSE_OFFLINE_SOLAR"] = self._orig_offline_solar
         self._tmpdir.cleanup()
 
     def test_health_index_twiml_and_outbound_validation(self) -> None:
@@ -180,7 +214,7 @@ class TestFastAPIAndConversationRelayWS(unittest.TestCase):
         self.assertEqual(r2.status_code, 200)
         self.assertTrue(r2.json()["sizing"]["sizing"]["roof_constrained"])
 
-        # Book site survey + SMS recap
+        # Book site survey + SMS recap (includes clickable Mobile Engineering Brief URL)
         r3 = self.client.post(
             "/api/simulate/turn",
             json={"session_id": sid, "text": "Please book the earliest survey and send me an SMS summary."},
@@ -189,6 +223,15 @@ class TestFastAPIAndConversationRelayWS(unittest.TestCase):
         d3 = r3.json()
         self.assertTrue(d3["booking"]["booked"])
         self.assertGreaterEqual(len(d3["call"]["sms_logs"]), 1)
+        self.assertIn(f"/brief/{sid}", d3["call"]["sms_logs"][0]["body"])
+
+        # Mobile-first printable Engineering Brief HTML endpoint
+        r_brief = self.client.get(f"/brief/{sid}")
+        self.assertEqual(r_brief.status_code, 200)
+        self.assertIn("Preliminary Solar PV &amp; BESS Engineering Brief", r_brief.text)
+        self.assertIn("ASCE 7", r_brief.text)
+        self.assertIn("NEC 705.12", r_brief.text)
+        self.assertIn("12-Month Seasonal Solar Yield", r_brief.text)
 
     def test_conversation_relay_ws_streaming_interrupt_and_dtmf_language(self) -> None:
         with self.client.websocket_connect("/ws") as ws:
@@ -265,6 +308,46 @@ class TestFastAPIAndConversationRelayWS(unittest.TestCase):
         self.assertEqual(d["sizing"]["financials"]["currency"], "VND")
         self.assertGreater(d["sizing"]["sizing"]["bess_kwh"], 0)
         self.assertIn("tiếng Việt", d["reply"])
+
+    def test_native_conversation_relay_warm_pe_handoff_and_action_webhook(self) -> None:
+        with self.client.websocket_connect("/ws") as ws:
+            ws.send_json(
+                {
+                    "type": "setup",
+                    "callSid": "CA_HANDOFF_TEST_01",
+                    "from": "+14155550177",
+                    "customParameters": {"direction": "inbound", "initialLanguage": "en-US"},
+                }
+            )
+            ws.send_json(
+                {
+                    "type": "prompt",
+                    "voicePrompt": "Please escalate me to a human PE engineer for a structural stamp review.",
+                }
+            )
+            saw_end_handoff = False
+            handoff_data_str = ""
+            for _ in range(80):
+                frame = ws.receive_json()
+                if frame["type"] == "end":
+                    saw_end_handoff = True
+                    handoff_data_str = frame.get("handoffData", "")
+                    break
+            self.assertTrue(saw_end_handoff, "Expected ConversationRelay native end + handoffData frame")
+            self.assertIn("ticket_id", handoff_data_str)
+
+        # Verify Twilio <Connect action="/twiml/handoff"> receives HandoffData cleanly
+        r_ho = self.client.post(
+            "/twiml/handoff",
+            data={"CallSid": "CA_HANDOFF_TEST_01", "HandoffData": handoff_data_str},
+        )
+        self.assertEqual(r_ho.status_code, 200)
+        self.assertIn("priority engineering handoff ticket", r_ho.text.lower())
+
+        saved = main_mod.store.get_call("CA_HANDOFF_TEST_01")
+        self.assertIsNotNone(saved)
+        assert saved is not None
+        self.assertGreaterEqual(len(saved["handoffs"]), 1)
 
 
 if __name__ == "__main__":

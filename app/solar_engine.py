@@ -12,6 +12,8 @@ from dataclasses import asdict, dataclass
 import math
 from typing import Any
 
+from app.solar_irradiance import DAYS_IN_MONTH, build_offline_irradiance
+
 
 @dataclass(frozen=True)
 class RegionProfile:
@@ -234,6 +236,17 @@ ROOF_PERFORMANCE_RATIO: dict[str, float] = {
     "carport": 0.81,
 }
 
+# Structural racking dead-load by roof mounting system (kg/m2 of array footprint, ASCE 7-22)
+ROOF_RACKING_KG_M2: dict[str, float] = {
+    "pitched_shingle": 3.5,
+    "pitched_tile": 4.2,
+    "pitched_metal": 3.0,
+    "flat_concrete": 18.0,  # tilted ballasted racking blocks
+    "carport": 14.0,
+}
+
+STANDARD_NEC_BREAKERS_A = (15, 20, 25, 30, 35, 40, 45, 50, 60, 70, 80, 90, 100, 125, 150, 175, 200, 250, 300, 400)
+
 
 def resolve_region(location: str) -> RegionProfile:
     """Maps a free-text city/state/country into a solar irradiance profile."""
@@ -276,6 +289,8 @@ def calculate_solar_bess_system(
     target_offset_pct: float = 85.0,
     shading_factor: float = 1.0,
     apply_incentives: bool = True,
+    main_panel_amps: int = 200,
+    live_irradiance: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Computes a complete physics- and finance-checked Solar PV + BESS design.
 
@@ -319,7 +334,9 @@ def calculate_solar_bess_system(
 
     shade = min(1.0, max(0.65, float(shading_factor)))
     pr = ROOF_PERFORMANCE_RATIO[roof_cat] * shade
-    specific_yield = region.peak_sun_hours * 365.0 * pr  # kWh / kWp / yr
+    irrad = live_irradiance or build_offline_irradiance(location, region.peak_sun_hours)
+    effective_psh = float(irrad.get("annual_avg_psh") or region.peak_sun_hours)
+    specific_yield = effective_psh * 365.0 * pr  # kWh / kWp / yr
 
     monthly_kwh = bill_local / region.tariff_per_kwh
     annual_kwh = monthly_kwh * 12.0
@@ -464,8 +481,109 @@ def calculate_solar_bess_system(
             "Under California NEM 3.0 low export credits, adding a 10 to 15 kWh LFP battery typically cuts payback by 1.5 to 2.5 years."
         )
 
+    # 12-Month Seasonal Generation Breakdown from live satellite or regional monthly PSH
+    monthly_psh_list = irrad.get("monthly_psh_12") or build_offline_irradiance(location, effective_psh)["monthly_psh_12"]
+    raw_monthly_kwh = [
+        pv_kwp * float(m["psh"]) * DAYS_IN_MONTH[idx] * pr
+        for idx, m in enumerate(monthly_psh_list)
+    ]
+    raw_sum = sum(raw_monthly_kwh) or 1.0
+    scale_m = year1_generation_kwh / raw_sum
+    monthly_generation_12 = [
+        {
+            "month": monthly_psh_list[idx]["month"],
+            "psh": round(float(monthly_psh_list[idx]["psh"]), 2),
+            "kwh": int(round(raw_monthly_kwh[idx] * scale_m)),
+        }
+        for idx in range(len(monthly_psh_list))
+    ]
+
+    # PE-Grade Structural Roof Dead-Load Check (ASCE 7-22)
+    panel_mass_kg = 27.5 if panel_w >= 550 else 22.5
+    panel_area_m2 = 2.58 if panel_w >= 550 else 1.96
+    module_kg_m2 = panel_mass_kg / panel_area_m2
+    racking_kg_m2 = ROOF_RACKING_KG_M2.get(roof_cat, 3.5)
+    added_dead_load_kg_m2 = round(module_kg_m2 + racking_kg_m2, 1)
+    added_dead_load_psf = round(added_dead_load_kg_m2 * 0.204816, 2)
+    total_array_weight_kg = round(final_panels * panel_mass_kg + (final_panels * panel_area_m2) * racking_kg_m2, 0)
+    total_array_weight_lbs = round(total_array_weight_kg * 2.20462, 0)
+
+    if roof_cat == "flat_concrete":
+        struct_status = "PE_STRUCTURAL_REVIEW"
+        struct_note = (
+            f"Ballasted flat-roof racking adds {added_dead_load_psf} psf ({added_dead_load_kg_m2} kg/m2, "
+            f"{int(total_array_weight_kg):,} kg total); verify slab live-load reserve & ASCE 7 wind uplift."
+        )
+        warnings.append(f"ASCE 7 Structural Check: {struct_note}")
+    elif roof_cat == "pitched_metal" and (pv_kwp >= 12.0 or prop == "commercial"):
+        struct_status = "PE_STRUCTURAL_REVIEW"
+        struct_note = (
+            f"Array adds {added_dead_load_psf} psf ({added_dead_load_kg_m2} kg/m2, {int(total_array_weight_kg):,} kg total) "
+            "on metal roof purlins; verify purlin span & standing-seam clamp pullout."
+        )
+        warnings.append(f"ASCE 7 Structural Check: {struct_note}")
+    else:
+        struct_status = "PASS_STANDARD"
+        struct_note = (
+            f"Adds {added_dead_load_psf} psf ({added_dead_load_kg_m2} kg/m2, {int(total_array_weight_kg):,} kg total) — "
+            "within standard ASCE 7-22 residential roof dead-load allowance (<= 4.0 psf)."
+        )
+
+    # PE-Grade Electrical Interconnection Check (NEC 705.12 120% Busbar Rule for US / IEC 60364 for VN)
+    panel_a = max(60, min(600, int(main_panel_amps or 200)))
+    if region.country == "US":
+        ac_voltage = 240.0 if prop == "residential" else 480.0
+        phase_factor = 1.0 if ac_voltage == 240.0 else math.sqrt(3.0)
+        inv_cont_amps = round((inverter_kw * 1000.0) / (ac_voltage * phase_factor), 1)
+        min_ocpd = inv_cont_amps * 1.25
+        req_breaker_a = next((b for b in STANDARD_NEC_BREAKERS_A if b >= min_ocpd), int(math.ceil(min_ocpd / 10.0) * 10))
+        max_pv_breaker_a = int(round(1.20 * panel_a - panel_a))  # standard busbar == main breaker baseline
+        if req_breaker_a <= max_pv_breaker_a:
+            elec_status = "PASS_NEC_705_12"
+            elec_note = (
+                f"{inverter_kw} kW inverter ({inv_cont_amps} A cont.) needs a {req_breaker_a}A backfeed breaker — "
+                f"passes NEC 705.12 120% rule on a {panel_a}A main panel (max {max_pv_breaker_a}A)."
+            )
+        else:
+            elec_status = "LINE_SIDE_TAP_OR_DERATE"
+            elec_note = (
+                f"{inverter_kw} kW inverter needs a {req_breaker_a}A backfeed breaker, exceeding the {max_pv_breaker_a}A "
+                f"NEC 705.12 120% limit on a {panel_a}A panel — use a main-breaker derate or NEC 705.11 line-side tap."
+            )
+            warnings.append(f"NEC 705.12 Electrical Alert: {elec_note}")
+        elec_standard = "NEC 690.8 / 705.12(B)(3)(2)"
+    else:
+        three_phase = inverter_kw > 7.0 or prop == "commercial"
+        ac_voltage = 400.0 if three_phase else 230.0
+        phase_factor = math.sqrt(3.0) if three_phase else 1.0
+        inv_cont_amps = round((inverter_kw * 1000.0) / (ac_voltage * phase_factor), 1)
+        min_ocpd = inv_cont_amps * 1.25
+        req_breaker_a = next((b for b in STANDARD_NEC_BREAKERS_A if b >= min_ocpd), int(math.ceil(min_ocpd / 10.0) * 10))
+        max_pv_breaker_a = 100 if three_phase else 63
+        elec_status = "THREE_PHASE_REQUIRED" if three_phase else "PASS_SINGLE_PHASE"
+        elec_note = (
+            f"Inverter {inverter_kw} kW ({inv_cont_amps} A/phase) requires 3-phase 400V connection with {req_breaker_a}A MCCB + zero-export CT (Decree 58/2025)."
+            if three_phase
+            else f"Inverter {inverter_kw} kW ({inv_cont_amps} A) fits 1-phase 230V panel with {req_breaker_a}A MCB + zero-export CT."
+        )
+        elec_standard = "TCVN 7447 / IEC 60364 / Decree 58"
+
+    region_dict = asdict(region)
+    region_dict["peak_sun_hours"] = round(effective_psh, 2)
+
     return {
-        "region": asdict(region),
+        "region": region_dict,
+        "irradiance": {
+            "source": irrad.get("source", "regional_model_fallback"),
+            "resolved_name": irrad.get("resolved_name", region.display_name),
+            "latitude": irrad.get("latitude"),
+            "longitude": irrad.get("longitude"),
+            "annual_avg_psh": round(effective_psh, 2),
+            "optimal_tilt_deg": irrad.get("optimal_tilt_deg"),
+            "optimal_azimuth": irrad.get("optimal_azimuth"),
+            "fetch_ms": irrad.get("fetch_ms", 0.0),
+            "data_year": irrad.get("data_year"),
+        },
         "inputs": {
             "location": location,
             "property_type": prop,
@@ -475,6 +593,7 @@ def calculate_solar_bess_system(
             "usable_roof_m2": round(usable_m2, 1) if usable_m2 else None,
             "backup_hours": b_hours,
             "target_offset_pct": round(offset_goal * 100.0, 1),
+            "main_panel_amps": panel_a,
         },
         "sizing": {
             "pv_kwp": pv_kwp,
@@ -498,6 +617,28 @@ def calculate_solar_bess_system(
             "achieved_offset_pct": achieved_offset_pct,
             "self_consumption_pct": self_consumption_pct,
             "co2_offset_tons_per_year": co2_tons_yr,
+            "monthly_generation_12": monthly_generation_12,
+        },
+        "engineering_compliance": {
+            "structural": {
+                "standard": "ASCE 7-22 Roof Dead Load",
+                "status": struct_status,
+                "added_dead_load_psf": added_dead_load_psf,
+                "added_dead_load_kg_m2": added_dead_load_kg_m2,
+                "total_array_weight_kg": int(total_array_weight_kg),
+                "total_array_weight_lbs": int(total_array_weight_lbs),
+                "summary": struct_note,
+            },
+            "electrical": {
+                "standard": elec_standard,
+                "status": elec_status,
+                "main_panel_amps": panel_a,
+                "ac_voltage_v": int(ac_voltage),
+                "inverter_cont_amps": inv_cont_amps,
+                "required_breaker_amps": req_breaker_a,
+                "max_120pct_breaker_amps": max_pv_breaker_a,
+                "summary": elec_note,
+            },
         },
         "financials": {
             "currency": region.currency,

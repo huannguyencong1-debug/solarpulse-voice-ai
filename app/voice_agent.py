@@ -12,20 +12,22 @@ from typing import Any
 
 from openai import AsyncOpenAI
 
-from app.solar_engine import calculate_solar_bess_system, format_currency_short
+from app.solar_engine import calculate_solar_bess_system, format_currency_short, resolve_region
+from app.solar_irradiance import fetch_live_solar_irradiance
 from app.storage import SolarPulseStore
 from app.twilio_service import TwilioService
 
 SYSTEM_PROMPT = """You are Sam, a warm, sharp senior rooftop solar and battery storage (BESS) engineering coordinator at SolarPulse Engineering.
 You are speaking on a LIVE PHONE CALL via Twilio ConversationRelay. Follow these voice rules strictly:
 1. Keep every response natural and concise: 1 to 3 short spoken sentences (under 55 words unless reading back a final sizing summary).
-2. NEVER output markdown, asterisks, bullet points, hashtags, JSON, code blocks, or emojis. Speak numbers cleanly in plain words or simple figures (e.g., "eight point six kilowatts", "five point four years").
+2. NEVER output markdown, asterisks, bullet points, hashtags, JSON, code blocks, or emojis. Speak numbers and units cleanly in natural words (e.g., "six point four five kilowatts", "thirty-five square meters", "seven point two years").
 3. Ask ONLY ONE focused question at a time so the caller never feels interrogated.
-4. Gather the essential engineering inputs naturally: city or state, average monthly electric bill, roof type and approximate usable roof area if known, and whether they want outage battery backup (and roughly how many hours).
-5. NEVER invent or estimate solar capacity, battery size, costs, or payback in your head. ALWAYS call `calculate_solar_bess_system` as soon as you have at least location and monthly electric bill, and call it again immediately whenever the caller changes roof size, bill, or backup hours (including after interrupting you).
-6. If `engineering_warnings` is non-empty (such as roof area capping the system or California NEM 3.0 storage advice), explain that engineering insight clearly like a licensed engineer.
-7. Offer to book a free engineer site survey using `check_survey_slots` and `book_site_survey`, and offer to text a technical summary using `send_sms_recap`.
-8. Bilingual support: default to English unless the caller speaks Vietnamese or asks for Vietnamese. If the caller switches to Vietnamese (or back to English), call `switch_call_language` immediately and continue naturally in that language."""
+4. Gather the essential engineering inputs naturally: street address or city, average monthly electric bill, roof type and approximate usable roof area, main electrical panel size (e.g., 100 amp or 200 amp) if known, and desired battery backup hours.
+5. NEVER invent or estimate solar capacity, battery size, costs, structural dead-load, or NEC 705.12 breaker limits in your head. ALWAYS call `calculate_solar_bess_system` as soon as you have at least location and monthly electric bill, and call it again immediately whenever the caller updates roof size, panel amps, bill, or backup hours (including after interrupting you).
+6. If `engineering_warnings` or `engineering_compliance` flags a physical roof cap, ASCE 7 dead-load review, NEC 705.12 120% busbar alert (such as a 100-amp panel needing a line-side tap), or California NEM 3.0 storage insight, explain that insight clearly like a licensed PE engineer.
+7. Offer to book a free engineer site survey (`check_survey_slots` + `book_site_survey`) and text a technical recap with their private Mobile Engineering Brief link (`send_sms_recap`).
+8. If the caller asks for a human PE engineer, structural stamp, or complex commercial interconnection (>100 kW / transformer upgrade), call `escalate_to_human_engineer` to perform a warm Twilio ConversationRelay handoff with full engineering context.
+9. Bilingual support: default to English unless the caller speaks Vietnamese or asks for Vietnamese. If the caller switches to Vietnamese (or back to English), call `switch_call_language` immediately and continue naturally in that language."""
 
 TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
@@ -78,6 +80,10 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "target_offset_pct": {
                         "type": "number",
                         "description": "Desired annual electricity bill offset percentage (30 to 100, default 85).",
+                    },
+                    "main_panel_amps": {
+                        "type": "integer",
+                        "description": "Main electrical service panel rating in amps (e.g., 100, 125, 150, 200, 400; default 200) for NEC 705.12 120% busbar rule verification.",
                     },
                 },
                 "required": ["location", "monthly_bill"],
@@ -160,6 +166,31 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "escalate_to_human_engineer",
+            "description": (
+                "Performs a warm Twilio ConversationRelay handoff to a licensed PE structural/electrical engineer "
+                "with full sizing, NEC 705.12, ASCE 7, and call context when the caller requests a human engineer "
+                "or has a complex commercial/structural case."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "reason": {"type": "string", "description": "Why the call is being escalated to a PE engineer."},
+                    "urgency": {
+                        "type": "string",
+                        "enum": ["standard", "high"],
+                        "description": "Escalation priority.",
+                    },
+                    "caller_name": {"type": "string", "description": "Caller's name if known."},
+                    "engineer_notes": {"type": "string", "description": "Key technical facts for the receiving engineer."},
+                },
+                "required": ["reason"],
+            },
+        },
+    },
 ]
 
 _MARKDOWN_STRIP_RE = re.compile(r"[*_`#~]+")
@@ -170,6 +201,20 @@ def sanitize_spoken_chunk(text: str) -> str:
     cleaned = _MARKDOWN_STRIP_RE.sub("", text)
     cleaned = cleaned.replace("\n", " ")
     return cleaned
+
+
+def normalize_spoken_units(text: str, language: str = "en-US") -> str:
+    """Expands abbreviated engineering symbols into natural spoken phrases for TTS."""
+    out = sanitize_spoken_chunk(text)
+    if language == "vi-VN":
+        out = re.sub(r"\bm2\b", "mét vuông", out, flags=re.IGNORECASE)
+        out = re.sub(r"\bkWp\b", "ki-lô-oát đỉnh", out)
+        out = re.sub(r"\bkWh\b", "ki-lô-oát giờ", out)
+    else:
+        out = re.sub(r"\bm2\b", "square meters", out, flags=re.IGNORECASE)
+        out = re.sub(r"\bsqft\b", "square feet", out, flags=re.IGNORECASE)
+        out = re.sub(r"\bpsf\b", "pounds per square foot", out, flags=re.IGNORECASE)
+    return out
 
 
 class CallSessionAgent:
@@ -185,6 +230,7 @@ class CallSessionAgent:
         llm_client: AsyncOpenAI | None,
         llm_model: str,
         language: str = "en-US",
+        public_base_url: str = "",
     ) -> None:
         self.call_sid = call_sid
         self.caller_phone = caller_phone
@@ -193,9 +239,11 @@ class CallSessionAgent:
         self.llm_client = llm_client
         self.llm_model = llm_model
         self.language = language
+        self.public_base_url = public_base_url.rstrip("/")
         self.messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
         self.latest_sizing: dict[str, Any] | None = None
         self.latest_booking: dict[str, Any] | None = None
+        self.latest_handoff: dict[str, Any] | None = None
         self.pending_state: dict[str, Any] = {}  # used by deterministic fallback when no LLM key
 
     def record_interrupt(self, utterance_until_interrupt: str) -> None:
@@ -207,13 +255,22 @@ class CallSessionAgent:
             else:
                 self.messages.pop()
 
+    def _brief_url(self) -> str:
+        if not self.public_base_url:
+            return f"/brief/{self.call_sid}"
+        return f"{self.public_base_url}/brief/{self.call_sid}"
+
     def _build_sms_body(self, custom_note: str = "") -> str:
+        brief_link = self._brief_url()
         if self.language == "vi-VN":
             parts = ["SolarPulse AI - Tom tat ky thuat Dien mat troi + BESS:"]
             if self.latest_sizing:
                 sz = self.latest_sizing["sizing"]
                 fn = self.latest_sizing["financials"]
                 pr = self.latest_sizing["production"]
+                comp = self.latest_sizing.get("engineering_compliance") or {}
+                st_c = comp.get("structural") or {}
+                el_c = comp.get("electrical") or {}
                 parts.append(
                     f"- He thong: {sz['pv_kwp']} kWp ({sz['panel_count']} tam {sz['panel_watts']}W), "
                     f"Inverter {sz['inverter_kw']} kW"
@@ -224,11 +281,17 @@ class CallSessionAgent:
                     f"Dau tu: {format_currency_short(fn['net_capex'], fn['currency'])} | "
                     f"Hoan von: {fn['payback_years']} nam"
                 )
+                if st_c and el_c:
+                    parts.append(
+                        f"- Kiem tra ky thuat: Tai mai {st_c.get('added_dead_load_kg_m2')} kg/m2 | "
+                        f"CB phat nguoc {el_c.get('required_breaker_amps')}A"
+                    )
             if self.latest_booking and self.latest_booking.get("booked"):
                 b = self.latest_booking
                 parts.append(
                     f"- Lich khao sat: {b['slot_display']} ({b['engineer_name']}) | Ma: {b['booking_id']}"
                 )
+            parts.append(f"- Ho so ky thuat (SVG + 20 nam): {brief_link}")
             if custom_note:
                 parts.append(f"- Ghi chu: {custom_note}")
             return "\n".join(parts)
@@ -238,6 +301,9 @@ class CallSessionAgent:
             sz = self.latest_sizing["sizing"]
             fn = self.latest_sizing["financials"]
             pr = self.latest_sizing["production"]
+            comp = self.latest_sizing.get("engineering_compliance") or {}
+            st_c = comp.get("structural") or {}
+            el_c = comp.get("electrical") or {}
             parts.append(
                 f"System: {sz['pv_kwp']} kWp ({sz['panel_count']}x{sz['panel_watts']}W), "
                 f"{sz['inverter_kw']} kW inverter"
@@ -248,11 +314,17 @@ class CallSessionAgent:
                 f"Net Cost: {format_currency_short(fn['net_capex'], fn['currency'])} | "
                 f"Payback: {fn['payback_years']} yrs"
             )
+            if st_c and el_c:
+                parts.append(
+                    f"PE Checks: ASCE 7 {st_c.get('added_dead_load_psf')} psf ({st_c.get('status')}) | "
+                    f"NEC 705.12 {el_c.get('required_breaker_amps')}A on {el_c.get('main_panel_amps')}A ({el_c.get('status')})"
+                )
         if self.latest_booking and self.latest_booking.get("booked"):
             b = self.latest_booking
             parts.append(
                 f"Site Survey: {b['slot_display']} w/ {b['engineer_name']} | Ref {b['booking_id']}"
             )
+        parts.append(f"Full Interactive Brief & SVG Diagram: {brief_link}")
         if custom_note:
             parts.append(f"Note: {custom_note}")
         return "\n".join(parts)
@@ -262,11 +334,15 @@ class CallSessionAgent:
         name: str,
         args: dict[str, Any],
         on_language_switch: Callable[[str], Awaitable[None]] | None = None,
+        on_handoff: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
-        """Executes deterministic engineering, booking, SMS, or language tools."""
+        """Executes deterministic engineering, booking, SMS, language, or PE handoff tools."""
         if name == "calculate_solar_bess_system":
+            location = str(args.get("location") or "California")
+            region = resolve_region(location)
+            live_irrad = await fetch_live_solar_irradiance(location, region.peak_sun_hours)
             result = calculate_solar_bess_system(
-                location=str(args.get("location") or "California"),
+                location=location,
                 monthly_bill=float(args.get("monthly_bill") or 250.0),
                 bill_currency=args.get("bill_currency"),
                 property_type=str(args.get("property_type") or "residential"),
@@ -275,6 +351,8 @@ class CallSessionAgent:
                 roof_type=str(args.get("roof_type") or "pitched_shingle"),
                 backup_hours=float(args.get("backup_hours") or 0.0),
                 target_offset_pct=float(args.get("target_offset_pct") or 85.0),
+                main_panel_amps=int(args.get("main_panel_amps") or 200),
+                live_irradiance=live_irrad,
             )
             self.latest_sizing = result
             self.store.update_call_meta(self.call_sid, sizing=result)
@@ -321,6 +399,37 @@ class CallSessionAgent:
                 await on_language_switch(target)
             return {"switched": True, "language": target}
 
+        if name == "escalate_to_human_engineer":
+            reason = str(args.get("reason") or "Caller requested licensed PE engineer consultation")
+            urgency = "high" if str(args.get("urgency", "high")).lower() == "high" else "standard"
+            caller_name = str(args.get("caller_name") or self.pending_state.get("caller_name") or "Caller")
+            notes = str(args.get("engineer_notes") or "")
+            handoff_payload = {
+                "reason": reason,
+                "urgency": urgency,
+                "caller_name": caller_name,
+                "call_sid": self.call_sid,
+                "language": self.language,
+                "brief_url": self._brief_url(),
+                "pv_kwp": self.latest_sizing["sizing"]["pv_kwp"] if self.latest_sizing else None,
+                "bess_kwh": self.latest_sizing["sizing"]["bess_kwh"] if self.latest_sizing else None,
+                "compliance": self.latest_sizing.get("engineering_compliance") if self.latest_sizing else None,
+            }
+            ticket = self.store.create_handoff_ticket(
+                call_sid=self.call_sid,
+                caller_name=caller_name,
+                caller_phone=self.caller_phone,
+                reason=reason,
+                urgency=urgency,
+                engineer_notes=notes,
+                payload=handoff_payload,
+            )
+            handoff_payload["ticket_id"] = ticket["ticket_id"]
+            self.latest_handoff = ticket
+            if on_handoff:
+                await on_handoff(handoff_payload)
+            return {**ticket, "handoff_initiated": True, "brief_url": self._brief_url()}
+
         return {"error": f"Unknown tool: {name}"}
 
     def _has_real_llm(self) -> bool:
@@ -334,6 +443,7 @@ class CallSessionAgent:
         on_token: Callable[[str], Awaitable[None]],
         on_tool_event: Callable[[str, dict[str, Any], dict[str, Any]], Awaitable[None]] | None = None,
         on_language_switch: Callable[[str], Awaitable[None]] | None = None,
+        on_handoff: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> tuple[str, float]:
         """Runs a streaming voice turn with tool execution and returns (full_reply, ttft_ms)."""
         t0 = time.perf_counter()
@@ -346,6 +456,7 @@ class CallSessionAgent:
                 on_token=on_token,
                 on_tool_event=on_tool_event,
                 on_language_switch=on_language_switch,
+                on_handoff=on_handoff,
             )
 
         ttft_ms = 0.0
@@ -359,8 +470,8 @@ class CallSessionAgent:
                 tools=TOOLS_SCHEMA,
                 tool_choice="auto",
                 stream=True,
-                temperature=0.35,
-                max_tokens=240,
+                temperature=0.3,
+                max_tokens=230,
             )
             text_buf: list[str] = []
             tool_calls_acc: dict[int, dict[str, str]] = {}
@@ -370,7 +481,7 @@ class CallSessionAgent:
                     continue
                 delta = chunk.choices[0].delta
                 if delta.content:
-                    clean = sanitize_spoken_chunk(delta.content)
+                    clean = normalize_spoken_units(delta.content, self.language)
                     if clean:
                         if ttft_ms == 0.0:
                             ttft_ms = round((time.perf_counter() - t0) * 1000.0, 1)
@@ -417,9 +528,27 @@ class CallSessionAgent:
                     parsed_args = json.loads(c["arguments"] or "{}")
                 except json.JSONDecodeError:
                     parsed_args = {}
+                # Spoken progress cushion before live external solar lookup so caller never hears dead air
+                if c["name"] == "calculate_solar_bess_system" and not final_reply_parts:
+                    cue = (
+                        "Anh chị đợi em một giây để em tra bức xạ mặt trời và kiểm tra tải mái nhé. "
+                        if self.language == "vi-VN"
+                        else "One second while I pull live solar irradiance and check your roof and electrical panel. "
+                    )
+                    if ttft_ms == 0.0:
+                        ttft_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                    final_reply_parts.append(cue)
+                    await on_token(cue)
+                t_tool = time.perf_counter()
                 tool_result = await self.execute_tool(
-                    c["name"], parsed_args, on_language_switch=on_language_switch
+                    c["name"],
+                    parsed_args,
+                    on_language_switch=on_language_switch,
+                    on_handoff=on_handoff,
                 )
+                tool_ms = round((time.perf_counter() - t_tool) * 1000.0, 1)
+                if isinstance(tool_result, dict):
+                    tool_result.setdefault("_exec_ms", tool_ms)
                 if on_tool_event:
                     await on_tool_event(c["name"], parsed_args, tool_result)
                 self.messages.append(
@@ -443,6 +572,7 @@ class CallSessionAgent:
         on_token: Callable[[str], Awaitable[None]],
         on_tool_event: Callable[[str, dict[str, Any], dict[str, Any]], Awaitable[None]] | None,
         on_language_switch: Callable[[str], Awaitable[None]] | None,
+        on_handoff: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> tuple[str, float]:
         """Deterministic simulator fallback when LLM_API_KEY is unset (local testing/demo)."""
         low = user_text.lower()
@@ -460,11 +590,20 @@ class CallSessionAgent:
                 await on_tool_event("switch_call_language", {"language": "en-US"}, res)
             lang_switched_to = "en-US"
 
-        # Extract numbers and entities for offline deterministic demo (also works inside bilingual switch prompts)
+        # Extract entities (location, bill, roof area, roof type, main panel amps, backup hours)
         for loc in ("san jose", "san francisco", "california", "austin", "texas", "phoenix", "arizona", "miami", "florida", "new york", "ho chi minh", "saigon", "hanoi", "da nang"):
             if loc in low:
                 st["location"] = loc.title()
                 break
+        if any(k in low for k in ("flat concrete", "concrete", "flat roof", "be tong")):
+            st["roof_type"] = "flat_concrete"
+        elif any(k in low for k in ("metal", "warehouse", "factory", "mai ton")):
+            st["roof_type"] = "pitched_metal"
+        elif any(k in low for k in ("tile", "clay", "ngoi")):
+            st["roof_type"] = "pitched_tile"
+        panel_m = re.search(r"(\d{2,3})\s*(?:amp|amps|a\b)\s*(?:main|panel|breaker|service)?", low)
+        if panel_m:
+            st["main_panel_amps"] = int(panel_m.group(1))
         bill_m = re.search(r"(?:\$|usd\s*)(\d[\d,\.]*)|(\d[\d,\.]*)\s*(?:dollars|usd|bucks|trieu|triệu|million)", low)
         if bill_m:
             raw_n = (bill_m.group(1) or bill_m.group(2)).replace(",", "")
@@ -488,7 +627,27 @@ class CallSessionAgent:
         elif any(w in low for w in ("battery", "bess", "backup", "storage", "pin")):
             st.setdefault("backup_hours", 8.0)
 
-        if any(w in low for w in ("book", "schedule", "appointment", "survey", "dat lich", "đặt lịch")):
+        if any(w in low for w in ("escalate", "human engineer", "pe engineer", "transfer me", "speak to an engineer", "structural stamp", "gặp kỹ sư")):
+            h_args = {
+                "reason": "Caller requested licensed PE structural/electrical review",
+                "urgency": "high",
+                "caller_name": st.get("caller_name", "Demo Caller"),
+                "engineer_notes": f"Location: {st.get('location', 'N/A')}, Panel: {st.get('main_panel_amps', 200)}A, Roof: {st.get('roof_type', 'pitched_shingle')}",
+            }
+            h_res = await self.execute_tool(
+                "escalate_to_human_engineer",
+                h_args,
+                on_language_switch=on_language_switch,
+                on_handoff=on_handoff,
+            )
+            if on_tool_event:
+                await on_tool_event("escalate_to_human_engineer", h_args, h_res)
+            reply = (
+                f"I am handing your full solar design, ASCE 7 roof check, and NEC 705.12 panel report directly to our senior PE engineer now under priority ticket {h_res['ticket_id']}. Please stay on the line."
+                if self.language != "vi-VN"
+                else f"Dạ em đang chuyển trực tiếp toàn bộ hồ sơ thiết kế, tải mái và thông số tủ điện của anh chị sang kỹ sư trưởng phụ trách theo mã ưu tiên {h_res['ticket_id']}."
+            )
+        elif any(w in low for w in ("book", "schedule", "appointment", "survey", "dat lich", "đặt lịch")):
             slots_res = await self.execute_tool("check_survey_slots", {"days_ahead": 5}, on_language_switch)
             if on_tool_event:
                 await on_tool_event("check_survey_slots", {"days_ahead": 5}, slots_res)
@@ -507,63 +666,72 @@ class CallSessionAgent:
             if self.language == "vi-VN":
                 reply = (
                     f"Dạ em đã đặt lịch khảo sát mái lúc {slot['display']} với kỹ sư {slot['engineer_name']}, mã {b_res['booking_id']}. "
-                    "Em cũng đã gửi tin nhắn SMS tóm tắt kỹ thuật và xác nhận lịch hẹn cho anh chị."
+                    "Em cũng đã gửi tin nhắn SMS kèm đường dẫn hồ sơ kỹ thuật chi tiết cho anh chị."
                 )
             else:
                 reply = (
                     f"You are booked for {slot['display']} with {slot['engineer_name']}, reference {b_res['booking_id']}. "
-                    "I also texted your full system brief and appointment confirmation."
+                    "I also texted your full engineering brief with a live link to your single-line diagram and 20-year cashflow."
                 )
         elif any(w in low for w in ("sms", "text me", "send summary", "gui tin nhan", "gửi tin nhắn")):
             res = await self.execute_tool("send_sms_recap", {}, on_language_switch)
             if on_tool_event:
                 await on_tool_event("send_sms_recap", {}, res)
             reply = (
-                "Dạ em vừa gửi tin nhắn SMS tóm tắt cấu hình điện mặt trời và pin lưu trữ qua số điện thoại của anh chị rồi ạ."
+                "Dạ em vừa gửi tin nhắn SMS kèm đường dẫn hồ sơ kỹ thuật điện mặt trời qua số của anh chị rồi ạ."
                 if self.language == "vi-VN"
-                else "I just texted your full solar and battery engineering summary to your phone. Would you like anything else adjusted?"
+                else "I just texted your full solar engineering brief and interactive diagram link to your phone. Would you like anything else adjusted?"
             )
         elif "location" in st and "monthly_bill" in st:
+            t_tool = time.perf_counter()
             res = await self.execute_tool("calculate_solar_bess_system", st, on_language_switch)
+            res["_exec_ms"] = round((time.perf_counter() - t_tool) * 1000.0, 1)
             if on_tool_event:
                 await on_tool_event("calculate_solar_bess_system", dict(st), res)
             sz = res["sizing"]
             fn = res["financials"]
             pr = res["production"]
+            el = res["engineering_compliance"]["electrical"]
+            st_c = res["engineering_compliance"]["structural"]
             if self.language == "vi-VN":
                 prefix = "Dạ em đã chuyển sang tiếng Việt. " if lang_switched_to == "vi-VN" else ""
                 bess_vi = (
-                    f" kèm pin lưu trữ LFP {sz['bess_kwh']:.0f} kWh cho {sz['backup_hours']:.0f} giờ dự phòng"
+                    f" kèm pin lưu trữ LFP {sz['bess_kwh']:.0f} ki-lô-oát giờ cho {sz['backup_hours']:.0f} giờ dự phòng"
                     if sz["bess_kwh"] > 0
                     else " không kèm pin lưu trữ"
                 )
                 reply = (
-                    f"{prefix}Với khu vực {res['region']['display_name']}, em tính sơ bộ hệ {sz['pv_kwp']} kWp "
-                    f"gồm {sz['panel_count']} tấm pin{bess_vi}, bù khoảng {pr['achieved_offset_pct']:.0f} phần trăm hóa đơn điện. "
-                    f"Chi phí đầu tư ước tính {format_currency_short(fn['net_capex'], fn['currency'])}, hoàn vốn trong {fn['payback_years']} năm. "
-                    "Anh chị có muốn đặt lịch kỹ sư khảo sát mái miễn phí hoặc nhận tin nhắn SMS tóm tắt không ạ?"
+                    f"{prefix}Với khu vực {res['region']['display_name']}, em tính sơ bộ hệ {sz['pv_kwp']} ki-lô-oát đỉnh "
+                    f"gồm {sz['panel_count']} tấm pin{bess_vi}, tải mái thêm {st_c['added_dead_load_kg_m2']} kg trên mét vuông, bù {pr['achieved_offset_pct']:.0f} phần trăm hóa đơn điện. "
+                    f"Đầu tư ước tính {format_currency_short(fn['net_capex'], fn['currency'])}, hoàn vốn {fn['payback_years']} năm. "
+                    "Anh chị có muốn đặt lịch kỹ sư khảo sát mái hoặc nhận đường dẫn hồ sơ kỹ thuật qua tin nhắn SMS không ạ?"
                 )
             else:
-                warn = f" Heads up: {res['engineering_warnings'][0]}" if res["engineering_warnings"] else ""
+                warn = f" Engineering heads-up: {res['engineering_warnings'][0]}" if res["engineering_warnings"] else ""
                 bess_txt = (
                     f" paired with a {sz['bess_kwh']:.0f} kilowatt-hour LFP battery for {sz['backup_hours']:.0f} hours of backup"
                     if sz["bess_kwh"] > 0
                     else " without battery storage"
                 )
+                nec_note = (
+                    f" Electrical check: your {el['main_panel_amps']}-amp main panel passes the NEC 705.12 120 percent rule with a {el['required_breaker_amps']}-amp backfeed breaker."
+                    if el["status"] == "PASS_NEC_705_12"
+                    else f" Electrical alert: a {el['required_breaker_amps']}-amp breaker exceeds the NEC 705.12 limit on your {el['main_panel_amps']}-amp panel, so we recommend a main-breaker derate or line-side tap."
+                )
                 reply = (
                     f"For {res['region']['display_name']}, I sized a {sz['pv_kwp']} kilowatt array "
                     f"with {sz['panel_count']} panels{bess_txt}, offsetting about {pr['achieved_offset_pct']:.0f} percent of your bill. "
-                    f"Estimated net investment is {format_currency_short(fn['net_capex'], fn['currency'])} with payback in {fn['payback_years']} years.{warn} "
-                    "Would you like to book a free engineer roof survey or text this summary?"
+                    f"Estimated net investment is {format_currency_short(fn['net_capex'], fn['currency'])} with payback in {fn['payback_years']} years.{nec_note}{warn} "
+                    "Would you like to book a free engineer roof survey or text this interactive brief?"
                 )
         elif lang_switched_to == "vi-VN":
-            reply = "Dạ em đã chuyển sang tiếng Việt ạ. Anh chị cho em xin tỉnh thành và hóa đơn điện trung bình mỗi tháng để em tính nhanh công suất điện mặt trời và pin lưu trữ."
+            reply = "Dạ em đã chuyển sang tiếng Việt ạ. Anh chị cho em xin địa chỉ và hóa đơn điện trung bình mỗi tháng để em tính nhanh công suất điện mặt trời và pin lưu trữ."
         elif lang_switched_to == "en-US":
-            reply = "Switched back to English. Which city is your roof in, and roughly what is your monthly electric bill?"
+            reply = "Switched back to English. Which city or address is your roof in, and roughly what is your monthly electric bill?"
         else:
             reply = (
                 "I would be glad to size a solar and battery system for you. "
-                "Which city is the property in, and roughly what is your average monthly electric bill?"
+                "Which city or address is the property in, and roughly what is your average monthly electric bill?"
             )
 
         # Stream cleanly word-by-word so interrupt/barge-in cancellation can be tested deterministically

@@ -24,11 +24,13 @@ from xml.sax.saxutils import quoteattr
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 
+from app.brief_renderer import render_engineering_brief_html
 from app.solar_engine import calculate_solar_bess_system
+from app.solar_irradiance import warm_irradiance_cache
 from app.storage import SolarPulseStore
 from app.twilio_service import TwilioService
 from app.voice_agent import CallSessionAgent
@@ -45,6 +47,11 @@ LLM_MODEL = os.getenv("LLM_MODEL", "gemini-2.5-flash").strip()
 app = FastAPI(title="SolarPulse AI — Twilio Voice AI Solar & BESS Engineering Concierge")
 store = SolarPulseStore()
 twilio_svc = TwilioService()
+
+
+@app.on_event("startup")
+async def _startup_warm_solar_cache() -> None:
+    asyncio.create_task(warm_irradiance_cache())
 
 
 def _make_llm_client() -> AsyncOpenAI | None:
@@ -99,6 +106,13 @@ def _resolve_public_host(request: Request) -> str:
     return fwd.strip().rstrip("/")
 
 
+def _resolve_public_base_url(request: Request) -> str:
+    host = _resolve_public_host(request)
+    is_local = host.startswith("localhost") or host.startswith("127.")
+    scheme = "http" if is_local else request.headers.get("x-forwarded-proto", "https")
+    return f"{scheme}://{host}"
+
+
 class OutboundCallRequest(BaseModel):
     to_phone: str = Field(..., description="Destination phone number in E.164 format, e.g. +14155551234")
     language: str = Field(default="en-US", description="Initial language: en-US or vi-VN")
@@ -120,11 +134,21 @@ class DirectCalcRequest(BaseModel):
     roof_type: str = "pitched_shingle"
     backup_hours: float = 0.0
     target_offset_pct: float = 85.0
+    main_panel_amps: int = 200
 
 
 @app.get("/")
 async def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
+
+
+@app.get("/brief/{call_sid}", response_class=HTMLResponse)
+async def engineering_brief(call_sid: str) -> HTMLResponse:
+    """Serves a mobile-first, print-to-PDF Engineering Dossier linked inside Twilio SMS."""
+    call = store.get_call(call_sid)
+    if not call:
+        raise HTTPException(status_code=404, detail="Engineering brief not found")
+    return HTMLResponse(content=render_engineering_brief_html(call))
 
 
 @app.get("/health")
@@ -207,9 +231,10 @@ async def api_outbound_call(req: OutboundCallRequest, request: Request) -> JSONR
 
 
 @app.post("/api/simulate/turn")
-async def api_simulate_turn(req: SimTurnRequest) -> dict[str, Any]:
+async def api_simulate_turn(req: SimTurnRequest, request: Request) -> dict[str, Any]:
     """Browser-based turn simulator driving the exact same CallSessionAgent + Live Dashboard."""
     sid = req.session_id or f"SIM-{uuid.uuid4().hex[:8].upper()}"
+    base_url = _resolve_public_base_url(request)
     agent = sim_agents.get(sid)
     if agent is None:
         store.upsert_call(sid, req.caller_phone, direction="browser_sim", language="en-US")
@@ -221,6 +246,7 @@ async def api_simulate_turn(req: SimTurnRequest) -> dict[str, Any]:
             llm_client=_make_llm_client(),
             llm_model=LLM_MODEL,
             language="en-US",
+            public_base_url=base_url,
         )
         sim_agents[sid] = agent
         await hub.broadcast({"type": "snapshot", "data": store.get_dashboard_snapshot()})
@@ -229,6 +255,7 @@ async def api_simulate_turn(req: SimTurnRequest) -> dict[str, Any]:
     await hub.broadcast({"type": "snapshot", "data": store.get_dashboard_snapshot()})
 
     tokens: list[str] = []
+    handoff_events: list[dict[str, Any]] = []
 
     async def _on_tok(tok: str) -> None:
         tokens.append(tok)
@@ -243,8 +270,19 @@ async def api_simulate_turn(req: SimTurnRequest) -> dict[str, Any]:
         )
         await hub.broadcast({"type": "snapshot", "data": store.get_dashboard_snapshot()})
 
+    async def _on_handoff(payload: dict[str, Any]) -> None:
+        handoff_events.append(payload)
+        store.add_event(
+            sid,
+            "handoff",
+            speaker="system",
+            text=f"Warm PE Escalation ({payload.get('ticket_id')}): {payload.get('reason')}",
+            meta=payload,
+        )
+        await hub.broadcast({"type": "snapshot", "data": store.get_dashboard_snapshot()})
+
     reply, ttft_ms = await agent.handle_user_prompt(
-        req.text, on_token=_on_tok, on_tool_event=_on_tool
+        req.text, on_token=_on_tok, on_tool_event=_on_tool, on_handoff=_on_handoff
     )
     store.update_call_meta(sid, ttft_ms=ttft_ms)
     store.add_event(sid, "transcript", speaker="agent", text=reply, meta={"ttft_ms": ttft_ms})
@@ -258,19 +296,25 @@ async def api_simulate_turn(req: SimTurnRequest) -> dict[str, Any]:
         "language": agent.language,
         "sizing": agent.latest_sizing,
         "booking": agent.latest_booking,
+        "handoff": agent.latest_handoff,
+        "brief_url": f"{base_url}/brief/{sid}",
         "call": store.get_call(sid),
     }
 
 
 def _summarize_tool_result(tool_name: str, result: dict[str, Any]) -> dict[str, Any]:
     if tool_name == "calculate_solar_bess_system" and "sizing" in result:
+        irr = result.get("irradiance") or {}
+        el = (result.get("engineering_compliance") or {}).get("electrical") or {}
+        st = (result.get("engineering_compliance") or {}).get("structural") or {}
         return {
             "pv_kwp": result["sizing"]["pv_kwp"],
             "bess_kwh": result["sizing"]["bess_kwh"],
-            "payback_years": result["financials"]["payback_years"],
-            "net_capex": result["financials"]["net_capex"],
-            "currency": result["financials"]["currency"],
-            "warnings": len(result.get("engineering_warnings") or []),
+            "payback_yrs": result["financials"]["payback_years"],
+            "source": "satellite" if irr.get("source") == "live_open_meteo_satellite" else "regional",
+            "nec_705_12": el.get("status"),
+            "asce7_psf": st.get("added_dead_load_psf"),
+            "tool_ms": result.get("_exec_ms", irr.get("fetch_ms", 0)),
         }
     if tool_name == "book_site_survey":
         return {"booked": result.get("booked"), "booking_id": result.get("booking_id"), "slot": result.get("slot_display")}
@@ -278,6 +322,8 @@ def _summarize_tool_result(tool_name: str, result: dict[str, Any]) -> dict[str, 
         return {"sent": result.get("sent"), "status": result.get("status")}
     if tool_name == "switch_call_language":
         return {"language": result.get("language")}
+    if tool_name == "escalate_to_human_engineer":
+        return {"ticket_id": result.get("ticket_id"), "urgency": result.get("urgency"), "handoff": True}
     return {"keys": list(result.keys())[:6]}
 
 
@@ -298,6 +344,8 @@ async def twiml_webhook(request: Request) -> Response:
     lang_param = request.query_params.get("lang") or VOICE_LANGUAGE
     direction = request.query_params.get("direction") or "inbound"
     ws_url = f"{ws_scheme}://{host}/ws"
+    base_url = f"{ext_scheme}://{host}"
+    handoff_action_url = f"{base_url}/twiml/handoff"
 
     if lang_param.lower().startswith("vi"):
         greeting = (
@@ -317,7 +365,7 @@ async def twiml_webhook(request: Request) -> Response:
 
     xml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-  <Connect>
+  <Connect action={quoteattr(handoff_action_url)}>
     <ConversationRelay
       url={quoteattr(ws_url)}
       welcomeGreeting={quoteattr(greeting)}
@@ -331,8 +379,50 @@ async def twiml_webhook(request: Request) -> Response:
       <Language code="vi-VN" ttsProvider="Google" voice={quoteattr(VOICE_NAME_VI)} />
       <Parameter name="direction" value={quoteattr(direction)} />
       <Parameter name="initialLanguage" value={quoteattr(lang_code)} />
+      <Parameter name="publicBaseUrl" value={quoteattr(base_url)} />
     </ConversationRelay>
   </Connect>
+</Response>"""
+    return Response(content=xml.strip(), media_type="application/xml")
+
+
+@app.post("/twiml/handoff")
+async def twiml_handoff_action(request: Request) -> Response:
+    """Twilio <Connect action> callback handling native ConversationRelay warm PE handoffs."""
+    form = dict(await request.form())
+    call_sid = str(form.get("CallSid") or "")
+    raw_handoff = str(form.get("HandoffData") or "").strip()
+    if not raw_handoff:
+        return Response(content='<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>', media_type="application/xml")
+
+    try:
+        data = json.loads(raw_handoff)
+    except json.JSONDecodeError:
+        data = {"raw": raw_handoff}
+
+    ticket_id = str(data.get("ticket_id") or "PE-PRIORITY")
+    if call_sid:
+        store.add_event(
+            call_sid,
+            "handoff",
+            speaker="twilio",
+            text=f"Twilio Connect action received handoffData for ticket {ticket_id}",
+            meta=data,
+        )
+        await hub.broadcast({"type": "snapshot", "data": store.get_dashboard_snapshot()})
+
+    escalation_phone = os.getenv("ENGINEER_ESCALATION_PHONE", "").strip()
+    if escalation_phone and escalation_phone.startswith("+"):
+        xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Say voice="Google.en-US-Journey-F">Connecting you now to our licensed P E solar engineer with priority ticket {ticket_id}.</Say>
+  <Dial>{escalation_phone}</Dial>
+</Response>"""
+    else:
+        xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Say voice="Google.en-US-Journey-F">Your priority engineering handoff ticket {ticket_id} is confirmed. Our licensed structural and electrical engineer has your full solar diagram and compliance sheet and will call you back within 15 minutes. Thank you for calling SolarPulse.</Say>
+  <Hangup/>
 </Response>"""
     return Response(content=xml.strip(), media_type="application/xml")
 
@@ -380,6 +470,19 @@ async def conversation_relay_ws(ws: WebSocket) -> None:
             }
         )
 
+    pending_handoff: list[dict[str, Any]] = []
+
+    async def queue_twilio_handoff(payload: dict[str, Any]) -> None:
+        pending_handoff.append(payload)
+        store.add_event(
+            call_sid,
+            "handoff",
+            speaker="system",
+            text=f"Warm PE Escalation queued ({payload.get('ticket_id')}): {payload.get('reason')}",
+            meta=payload,
+        )
+        await hub.broadcast({"type": "snapshot", "data": store.get_dashboard_snapshot()})
+
     async def run_prompt_turn(user_text: str) -> None:
         assert agent is not None
         store.add_event(call_sid, "transcript", speaker="caller", text=user_text)
@@ -404,6 +507,7 @@ async def conversation_relay_ws(ws: WebSocket) -> None:
                 on_token=_on_tok,
                 on_tool_event=_on_tool,
                 on_language_switch=switch_twilio_language,
+                on_handoff=queue_twilio_handoff,
             )
             await safe_send({"type": "text", "token": "", "last": True})
             store.update_call_meta(call_sid, ttft_ms=ttft_ms)
@@ -411,6 +515,9 @@ async def conversation_relay_ws(ws: WebSocket) -> None:
                 store.add_event(
                     call_sid, "transcript", speaker="agent", text=reply, meta={"ttft_ms": ttft_ms}
                 )
+            if pending_handoff:
+                payload = pending_handoff.pop(0)
+                await safe_send({"type": "end", "handoffData": json.dumps(payload)})
             await hub.broadcast({"type": "snapshot", "data": store.get_dashboard_snapshot()})
         except asyncio.CancelledError:
             # Cleanly aborted due to caller barge-in; do not emit trailing last=True
@@ -436,6 +543,7 @@ async def conversation_relay_ws(ws: WebSocket) -> None:
                 custom = event.get("customParameters") or {}
                 direction = str(custom.get("direction") or "inbound")
                 init_lang = str(custom.get("initialLanguage") or VOICE_LANGUAGE)
+                pub_base = str(custom.get("publicBaseUrl") or (f"https://{PUBLIC_HOST}" if PUBLIC_HOST else ""))
                 caller_phone = str(
                     event.get("to") if direction == "outbound" else event.get("from") or "unknown"
                 )
@@ -454,6 +562,7 @@ async def conversation_relay_ws(ws: WebSocket) -> None:
                     llm_client=_make_llm_client(),
                     llm_model=LLM_MODEL,
                     language=init_lang,
+                    public_base_url=pub_base,
                 )
                 await hub.broadcast({"type": "snapshot", "data": store.get_dashboard_snapshot()})
 

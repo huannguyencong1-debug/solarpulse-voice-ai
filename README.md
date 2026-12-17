@@ -36,13 +36,15 @@ Caller Phone / Judge Phone (Inbound Dial OR 1-Click Outbound Trigger)
 
 ---
 
-## Key Features Built for Real Phone Calls
+## Key Features Built for Real Phone Calls (V2.0)
 
-- **True Barge-In Cancellation:** Every spoken turn executes inside a dedicated `asyncio.Task`. When Twilio emits `{"type": "interrupt"}`, the active LLM stream cancels immediately, conversation history trims to `utteranceUntilInterrupt`, and the agent pivots to the caller's correction without talking over them.
-- **Physics-Backed Roof & BESS Engineering (Zero Hallucinated Math):** Models 9 regional solar irradiance & utility tariff profiles across the US (CA NEM 3.0, TX, AZ, FL, NY, National Avg) and Vietnam (Ho Chi Minh City, Hanoi, Da Nang). Enforces real roof-area packing limits (`m2/kWp` by roof type), caps capacity automatically if a roof is tight, flags engineering warnings, and simulates 20-year cumulative net cashflow with `0.5%/yr` degradation, `2.5%/yr` tariff escalation, and Year-12 LFP battery refresh.
+- **True Barge-In Cancellation:** Every spoken turn executes inside a dedicated `asyncio.Task`. When Twilio emits `{"type": "interrupt"}`, the active LLM stream cancels immediately (`<50 ms`), conversation history trims to `utteranceUntilInterrupt`, and the agent pivots to the caller's correction without talking over them.
+- **Live Satellite Solar Irradiance + 12-Month Yield (`Open-Meteo`):** Geocodes real street addresses or cities mid-call (with pre-warmed metro cache and `<2.2s` strict fallback), pulling real 12-month historical solar radiation (`kWh/m2/day`), latitude-optimal tilt angle, and seasonal Jan–Dec generation curves.
+- **Authentic PE Engineering Compliance (`ASCE 7-22` + `NEC 705.12`):** Automatically calculates added roof dead-load (`psf` & `kg/m2`) for shingled, tile, metal, and ballasted flat-concrete roofs, and verifies the **NEC 705.12 120% Busbar Rule** against the caller's `100A`/`200A` main panel—flagging line-side taps or structural reviews right on the call.
+- **Clickable Mobile Engineering Brief in Twilio SMS (`/brief/<call_sid>`):** Every SMS recap includes a live private link to a mobile-responsive, print-to-PDF Engineering Dossier containing the caller's Single-Line Electrical SVG, 12-month solar yield chart, 20-year cashflow curve, ASCE 7 / NEC 705.12 compliance cards, and confirmed PE survey ticket.
+- **Native Twilio ConversationRelay Warm PE Handoff (`handoffData` + `/twiml/handoff`):** Complex commercial or structural-stamp requests cleanly emit Twilio's native `{"type": "end", "handoffData": ...}` escalation payload into `<Connect action="/twiml/handoff">` with a persistent priority ticket and full engineering context.
 - **Bilingual Live Switching (`en-US` <-> `vi-VN`):** Defaults to English for international callers and switches ConversationRelay's STT + TTS language seamlessly mid-call via voice request or pressing **`2`** (`DTMF`).
-- **Two Ways for Judges to Test Live:** Dial the Twilio hotline directly **OR** open the Live Dashboard, enter a phone number, and click **Call My Phone** (`POST /api/calls/outbound`), plus an offline-ready **Browser Call Simulator** driving the exact same agent and dashboard WebSocket.
-- **Production Abuse & Budget Guardrails:** Outbound demo calls enforce per-IP cooldowns (`20s`), destination prefix allowlists (`+1`, `+84`), a persistent SQLite daily cap (`MAX_OUTBOUND_CALLS_PER_DAY=20`), a `10-minute` Twilio call duration cap (`time_limit=600`), and proxy-aware `X-Twilio-Signature` validation for Cloud Run.
+- **Two Ways for Judges to Test Live + Abuse Guardrails:** Dial the Twilio hotline directly **OR** click **Call My Phone** (`POST /api/calls/outbound`), guarded by `20s` per-IP cooldowns, `+1`/`+84` prefix allowlists, persistent SQLite daily cap (`20/day`), `10-minute` call cap (`time_limit=600`), and proxy-aware `X-Twilio-Signature` validation.
 
 ---
 

@@ -137,8 +137,26 @@
     .kpi .k-sub { font-size: 11.5px; color: #cbd5e1; margin-top: 2px; }
     .warn-box {
       display: none; background: #3b2506; border: 1px solid var(--amber); color: #fde68a;
-      border-radius: 10px; padding: 10px 14px; font-size: 13px;
+      border-radius: 10px; padding: 10px 14px; font-size: 12.5px;
     }
+    .pe-strip {
+      display: grid; grid-template-columns: repeat(3, 1fr) auto; gap: 10px; align-items: center;
+      background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+    }
+    @media (max-width: 1200px) { .pe-strip { grid-template-columns: 1fr 1fr; } }
+    .pe-item { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+    .pe-item .pe-lbl { font-size: 10.5px; color: var(--muted); text-transform: uppercase; font-weight: 700; }
+    .pe-item .pe-val { font-size: 12.5px; font-weight: 700; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .pe-ok { color: var(--green) !important; }
+    .pe-warn { color: var(--amber) !important; }
+    .btn-brief {
+      background: #172554; color: #93c5fd; border: 1px solid var(--blue); border-radius: 7px;
+      padding: 8px 12px; font-size: 12px; font-weight: 700; text-decoration: none; white-space: nowrap;
+      display: inline-flex; align-items: center; gap: 5px;
+    }
+    .btn-brief:hover { background: #1e3a8a; color: #fff; }
+    .btn-brief.disabled { opacity: 0.45; pointer-events: none; }
+    .msg.handoff { background: #3b1318; border-color: #ef4444; font-size: 12px; color: #fecaca; }
     .two-col { display: grid; grid-template-columns: 1.15fr 1fr; gap: 16px; }
     @media (max-width: 1200px) { .two-col { grid-template-columns: 1fr; } }
     .svg-wrap {
@@ -202,8 +220,9 @@
         <div style="font-size:11.5px;color:#94a3b8;font-weight:700;text-transform:uppercase;">Interactive Browser Call Simulator (Exact Same Voice Agent &amp; Tools)</div>
         <div class="preset-row">
           <button class="preset-btn" data-text="Hi, I live in San Jose California and my electric bill is $380 a month. I want 12 hours of battery backup.">San Jose + 12h BESS</button>
-          <button class="preset-btn" data-text="Wait, my usable roof is only 35 m2 of flat concrete. Recalculate what fits.">Tight Roof (35 m2)</button>
-          <button class="preset-btn" data-text="Great, please book the earliest engineer site survey and text me the summary.">Book + SMS Recap</button>
+          <button class="preset-btn" data-text="Wait, my usable roof is only 35 m2 of flat concrete and my main panel is 100 amp. Recalculate.">Tight Roof + 100A NEC</button>
+          <button class="preset-btn" data-text="Great, please book the earliest engineer site survey and text me the summary.">Book + SMS Brief</button>
+          <button class="preset-btn" data-text="Please escalate me to a human PE engineer for a structural stamp review.">PE Warm Handoff</button>
           <button class="preset-btn" data-text="Chuyen sang tieng Viet, nha toi o Ho Chi Minh City hoa don dien 8 trieu moi thang va can pin 6 gio.">VN Bilingual Test</button>
         </div>
         <div class="sim-input-row">
@@ -223,6 +242,22 @@
         <div class="kpi"><div class="k-lbl">Simple Payback</div><div class="k-val" id="k-payback" style="color:var(--green);">—</div><div class="k-sub" id="k-sav">Year-1 savings</div></div>
         <div class="kpi"><div class="k-lbl">Annual Yield</div><div class="k-val" id="k-yield" style="color:var(--amber);">—</div><div class="k-sub" id="k-offset">Bill offset %</div></div>
         <div class="kpi"><div class="k-lbl">Roof &amp; CO2</div><div class="k-val" id="k-roof" style="color:#38bdf8;">—</div><div class="k-sub" id="k-co2">CO2 offset / yr</div></div>
+      </div>
+
+      <div class="pe-strip">
+        <div class="pe-item">
+          <span class="pe-lbl">Solar Irradiance Source</span>
+          <span class="pe-val" id="pe-irrad">Awaiting site address...</span>
+        </div>
+        <div class="pe-item">
+          <span class="pe-lbl">ASCE 7 Roof Dead Load</span>
+          <span class="pe-val" id="pe-struct">—</span>
+        </div>
+        <div class="pe-item">
+          <span class="pe-lbl">NEC 705.12 (120% Busbar)</span>
+          <span class="pe-val" id="pe-elec">—</span>
+        </div>
+        <a id="btn-open-brief" class="btn-brief disabled" href="#" target="_blank" rel="noopener">Open Mobile Brief</a>
       </div>
 
       <div class="warn-box" id="warn-box"></div>
@@ -298,24 +333,38 @@
         </div>
       </div>
 
-      <!-- Bottom Row: Bookings + SMS Log -->
+      <!-- Middle Row: 12-Month Seasonal Yield + Confirmed Surveys / PE Handoffs -->
       <div class="two-col">
         <div class="card">
           <div class="card-hdr">
-            <h2>Confirmed Engineer Site Surveys</h2>
-            <span class="pill" id="slots-pill">Open slots: —</span>
+            <h2>12-Month Seasonal Solar Yield</h2>
+            <span class="pill" id="tilt-pill">Optimal Tilt: —</span>
           </div>
-          <div id="bookings-list" style="display:flex;flex-direction:column;gap:8px;">
-            <div class="ticket" style="color:#94a3b8;">No site survey booked yet. Ask Sam to check openings and book a roof engineer visit.</div>
+          <div class="svg-wrap">
+            <svg id="mo-svg" viewBox="0 0 560 190" width="100%" height="182" xmlns="http://www.w3.org/2000/svg">
+              <rect width="560" height="190" fill="#0b1120" />
+              <text x="280" y="100" fill="#64748b" font-size="12.5" text-anchor="middle">Run a call or simulation to plot Jan–Dec site solar generation (kWh/mo)</text>
+            </svg>
           </div>
         </div>
         <div class="card">
           <div class="card-hdr">
-            <h2>Automated SMS Recap</h2>
-            <span class="pill" id="sms-pill">0 sent</span>
+            <h2>Confirmed Surveys &amp; PE Handoffs</h2>
+            <span class="pill" id="slots-pill">Open slots: —</span>
           </div>
-          <div id="sms-box" class="sms-pre" style="color:#94a3b8;">SMS engineering summary will appear here immediately when triggered during the phone call.</div>
+          <div id="bookings-list" style="display:flex;flex-direction:column;gap:8px;max-height:190px;overflow-y:auto;">
+            <div class="ticket" style="color:#94a3b8;">No site survey or PE escalation yet. Ask Sam to book a roof survey or escalate to a PE engineer.</div>
+          </div>
         </div>
+      </div>
+
+      <!-- Bottom Row: Automated SMS Technical Recap -->
+      <div class="card">
+        <div class="card-hdr">
+          <h2>Automated SMS Recap (With Live Mobile Brief Link)</h2>
+          <span class="pill" id="sms-pill">0 sent</span>
+        </div>
+        <div id="sms-box" class="sms-pre" style="color:#94a3b8;">SMS engineering summary + clickable mobile brief URL will appear here immediately when triggered during the phone call.</div>
       </div>
     </section>
   </main>
@@ -380,6 +429,30 @@
       svg.innerHTML = html;
     }
 
+    function renderMonthlyYield(monthly) {
+      const svg = document.getElementById("mo-svg");
+      if (!monthly || !monthly.length) return;
+      const W = 560, H = 190, padL = 48, padR = 16, padT = 18, padB = 28;
+      const maxKwh = Math.max(...monthly.map(m => m.kwh), 1);
+      const plotW = W - padL - padR, plotH = H - padT - padB;
+      const step = plotW / monthly.length, barW = step * 0.62;
+      let html = `<rect width="${W}" height="${H}" fill="#0b1120" />`;
+      [0.25, 0.5, 0.75, 1.0].forEach(f => {
+        const y = padT + plotH * (1 - f);
+        html += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="#1e293b" stroke-width="1" />`;
+        html += `<text x="${padL - 6}" y="${(y + 3).toFixed(1)}" fill="#94a3b8" font-size="9.5" text-anchor="end">${Math.round(maxKwh * f).toLocaleString()}</text>`;
+      });
+      monthly.forEach((m, i) => {
+        const bh = (m.kwh / maxKwh) * plotH;
+        const x = padL + i * step + (step - barW) / 2;
+        const y = padT + plotH - bh;
+        const fill = m.kwh >= maxKwh * 0.75 ? "#14b8a6" : "#3b82f6";
+        html += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="3" fill="${fill}" />`;
+        html += `<text x="${(x + barW / 2).toFixed(1)}" y="${H - 10}" fill="#cbd5e1" font-size="9.5" text-anchor="middle">${escHtml(m.month)}</text>`;
+      });
+      svg.innerHTML = html;
+    }
+
     function renderSnapshot(snap) {
       if (!snap) return;
       const hotline = document.getElementById("hotline-pill");
@@ -395,20 +468,38 @@
         : (snap.available_slots ? snap.available_slots.length : 0);
       document.getElementById("slots-pill").textContent = "Open slots: " + openCount;
 
-      // Bookings list
+      // Bookings + PE Escalation Handoffs list
       const bList = document.getElementById("bookings-list");
-      if (snap.bookings && snap.bookings.length) {
-        bList.innerHTML = snap.bookings.map(b => `
-          <div class="ticket">
-            <div style="display:flex;justify-content:space-between;font-weight:700;color:#5eead4;">
-              <span>${escHtml(b.booking_id)} — ${escHtml(b.caller_name)}</span>
-              <span>${escHtml(b.slot_iso.replace("T", " "))}</span>
+      const cards = [];
+      if (snap.handoffs && snap.handoffs.length) {
+        snap.handoffs.forEach(h => {
+          cards.push(`
+            <div class="ticket" style="border-color:#ef4444;">
+              <div style="display:flex;justify-content:space-between;font-weight:700;color:#fca5a5;">
+                <span>PE HANDOFF ${escHtml(h.ticket_id)} (${escHtml((h.urgency || "high").toUpperCase())})</span>
+                <span>${escHtml((h.status || "").replace("_", " "))}</span>
+              </div>
+              <div style="color:#e2e8f0;margin-top:3px;">${escHtml(h.reason)}</div>
+              <div style="color:#94a3b8;font-size:11px;margin-top:2px;">Caller: ${escHtml(h.caller_name)} · ${escHtml(h.engineer_notes || "")}</div>
             </div>
-            <div style="color:#cbd5e1;margin-top:3px;">Engineer: <b>${escHtml(b.engineer_name)}</b> | ${escHtml(b.address)}</div>
-            <div style="color:#94a3b8;font-size:11.5px;margin-top:2px;">Design: ${b.pv_kwp || "—"} kWp PV${b.bess_kwh ? " + " + b.bess_kwh + " kWh BESS" : ""}</div>
-          </div>
-        `).join("");
+          `);
+        });
       }
+      if (snap.bookings && snap.bookings.length) {
+        snap.bookings.forEach(b => {
+          cards.push(`
+            <div class="ticket">
+              <div style="display:flex;justify-content:space-between;font-weight:700;color:#5eead4;">
+                <span>${escHtml(b.booking_id)} — ${escHtml(b.caller_name)}</span>
+                <span>${escHtml(b.slot_iso.replace("T", " "))}</span>
+              </div>
+              <div style="color:#cbd5e1;margin-top:3px;">Engineer: <b>${escHtml(b.engineer_name)}</b> | ${escHtml(b.address)}</div>
+              <div style="color:#94a3b8;font-size:11.5px;margin-top:2px;">Design: ${b.pv_kwp || "—"} kWp PV${b.bess_kwh ? " + " + b.bess_kwh + " kWh BESS" : ""}</div>
+            </div>
+          `);
+        });
+      }
+      if (cards.length) bList.innerHTML = cards.join("");
 
       const call = snap.active_call;
       if (!call) return;
@@ -439,6 +530,9 @@
           }
           if (ev.kind === "barge_in") {
             return `<div class="msg barge"><div class="who">BARGE-IN INTERRUPT</div>${escHtml(ev.text)}</div>`;
+          }
+          if (ev.kind === "handoff") {
+            return `<div class="msg handoff"><div class="who">TWILIO WARM PE HANDOFF</div>${escHtml(ev.text)}</div>`;
           }
           return `<div class="msg sys"><div class="who">${escHtml(ev.kind)}</div>${escHtml(ev.text)}</div>`;
         }).join("");
@@ -495,12 +589,40 @@
         const wb = document.getElementById("warn-box");
         if (s.engineering_warnings && s.engineering_warnings.length) {
           wb.style.display = "block";
-          wb.innerHTML = "<b>Engineering Advisory:</b> " + s.engineering_warnings.join(" | ");
+          wb.innerHTML = "<b>PE Engineering Advisory:</b> " + s.engineering_warnings.map(escHtml).join(" | ");
         } else {
           wb.style.display = "none";
         }
 
+        // PE Compliance & Live Irradiance Strip + Mobile Brief Link
+        const irr = s.irradiance || {};
+        const comp = s.engineering_compliance || {};
+        const stC = comp.structural || {};
+        const elC = comp.electrical || {};
+        const irradEl = document.getElementById("pe-irrad");
+        const srcTag = irr.source === "live_open_meteo_satellite" ? "Satellite" : "Regional";
+        irradEl.textContent = `${srcTag}: ${rg.peak_sun_hours} PSH (${irr.latitude ?? "—"}, ${irr.longitude ?? "—"})`;
+        irradEl.className = "pe-val " + (irr.source === "live_open_meteo_satellite" ? "pe-ok" : "");
+        document.getElementById("tilt-pill").textContent = irr.optimal_tilt_deg ? `Optimal Tilt: ${irr.optimal_tilt_deg}°` : "Optimal Tilt: —";
+
+        const stEl = document.getElementById("pe-struct");
+        stEl.textContent = stC.added_dead_load_psf
+          ? `${stC.added_dead_load_psf} psf (${stC.added_dead_load_kg_m2} kg/m2) · ${stC.status === "PASS_STANDARD" ? "PASS" : "PE REVIEW"}`
+          : "—";
+        stEl.className = "pe-val " + (stC.status === "PASS_STANDARD" ? "pe-ok" : "pe-warn");
+
+        const elEl = document.getElementById("pe-elec");
+        elEl.textContent = elC.required_breaker_amps
+          ? `${elC.required_breaker_amps}A / ${elC.main_panel_amps}A · ${String(elC.status || "").startsWith("PASS") ? "PASS" : "DERATE / TAP"}`
+          : "—";
+        elEl.className = "pe-val " + (String(elC.status || "").startsWith("PASS") ? "pe-ok" : "pe-warn");
+
+        const briefBtn = document.getElementById("btn-open-brief");
+        briefBtn.href = `/brief/${encodeURIComponent(call.call_sid)}`;
+        briefBtn.classList.remove("disabled");
+
         renderCashflow(fn.cashflow_20yr, fn.currency, fn.payback_years);
+        renderMonthlyYield(pr.monthly_generation_12 || []);
       }
     }
 

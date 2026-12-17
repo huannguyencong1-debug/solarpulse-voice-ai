@@ -96,6 +96,19 @@ class SolarPulseStore:
                     call_sid TEXT,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS handoff_tickets (
+                    ticket_id TEXT PRIMARY KEY,
+                    call_sid TEXT NOT NULL,
+                    caller_name TEXT NOT NULL,
+                    caller_phone_masked TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    urgency TEXT NOT NULL DEFAULT 'standard',
+                    engineer_notes TEXT,
+                    payload_json TEXT,
+                    status TEXT NOT NULL DEFAULT 'queued_for_pe',
+                    created_at TEXT NOT NULL
+                );
                 """
             )
 
@@ -358,6 +371,52 @@ class SolarPulseStore:
             ).fetchone()
             return int(row["cnt"]) if row else 1
 
+    def create_handoff_ticket(
+        self,
+        *,
+        call_sid: str,
+        caller_name: str,
+        caller_phone: str,
+        reason: str,
+        urgency: str = "high",
+        engineer_notes: str = "",
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        ticket_id = f"PE-{datetime.now(timezone.utc).strftime('%m%d%H%M%S')}"
+        now = self._now_iso()
+        masked = self.mask_phone(caller_phone)
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO handoff_tickets (
+                    ticket_id, call_sid, caller_name, caller_phone_masked,
+                    reason, urgency, engineer_notes, payload_json, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued_for_pe', ?)
+                """,
+                (
+                    ticket_id,
+                    call_sid,
+                    caller_name,
+                    masked,
+                    reason,
+                    urgency,
+                    engineer_notes,
+                    json.dumps(payload or {}),
+                    now,
+                ),
+            )
+        return {
+            "ticket_id": ticket_id,
+            "call_sid": call_sid,
+            "caller_name": caller_name,
+            "caller_phone_masked": masked,
+            "reason": reason,
+            "urgency": urgency,
+            "engineer_notes": engineer_notes,
+            "status": "queued_for_pe",
+            "created_at": now,
+        }
+
     def get_call(self, call_sid: str) -> dict[str, Any] | None:
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT * FROM calls WHERE call_sid = ?", (call_sid,)).fetchone()
@@ -395,6 +454,21 @@ class SolarPulseStore:
                     "SELECT * FROM sms_logs WHERE call_sid = ? ORDER BY id DESC", (call_sid,)
                 ).fetchall()
             ]
+            handoffs = [
+                {
+                    "ticket_id": h["ticket_id"],
+                    "caller_name": h["caller_name"],
+                    "reason": h["reason"],
+                    "urgency": h["urgency"],
+                    "engineer_notes": h["engineer_notes"],
+                    "status": h["status"],
+                    "created_at": h["created_at"],
+                }
+                for h in conn.execute(
+                    "SELECT * FROM handoff_tickets WHERE call_sid = ? ORDER BY created_at DESC",
+                    (call_sid,),
+                ).fetchall()
+            ]
             return {
                 "call_sid": row["call_sid"],
                 "caller_phone_masked": self.mask_phone(row["caller_phone"]),
@@ -411,6 +485,7 @@ class SolarPulseStore:
                 "events": events,
                 "bookings": bookings,
                 "sms_logs": sms,
+                "handoffs": handoffs,
             }
 
     def get_dashboard_snapshot(self) -> dict[str, Any]:
@@ -421,6 +496,9 @@ class SolarPulseStore:
             booking_rows = conn.execute(
                 "SELECT booking_id, call_sid, caller_name, caller_phone, address, slot_iso, engineer_name, pv_kwp, bess_kwh, created_at FROM bookings ORDER BY created_at DESC LIMIT 10"
             ).fetchall()
+            handoff_rows = conn.execute(
+                "SELECT ticket_id, call_sid, caller_name, caller_phone_masked, reason, urgency, engineer_notes, status, created_at FROM handoff_tickets ORDER BY created_at DESC LIMIT 6"
+            ).fetchall()
         calls = [c for r in call_rows if (c := self.get_call(r["call_sid"]))]
         bookings = [
             {**dict(b), "caller_phone_masked": self.mask_phone(b["caller_phone"])}
@@ -428,6 +506,7 @@ class SolarPulseStore:
         ]
         for b in bookings:
             b.pop("caller_phone", None)
+        handoffs = [dict(h) for h in handoff_rows]
         all_open = self.get_available_slots(days_ahead=5)
         return {
             "active_call": calls[0] if calls else None,
@@ -447,6 +526,7 @@ class SolarPulseStore:
                 for c in calls
             ],
             "bookings": bookings,
+            "handoffs": handoffs,
             "available_slots": all_open[:4],
             "total_available_slots": len(all_open),
         }
